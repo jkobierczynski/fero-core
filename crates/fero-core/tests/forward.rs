@@ -209,9 +209,16 @@ fn socks_proxy_over_tunnels() {
         });
 
         // SOCKS 5 by name: "localhost" is resolved by the server.
+        // Win32-OpenSSH tries only ::1 for it and the echo server is on
+        // 127.0.0.1, so there the name is the address in text form.
+        let name: &[u8] = if std::env::consts::OS == "windows" {
+            b"127.0.0.1"
+        } else {
+            b"localhost"
+        };
         let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
-        let mut req = vec![5, 1, 0, 5, 1, 0, 3, 9];
-        req.extend_from_slice(b"localhost");
+        let mut req = vec![5, 1, 0, 5, 1, 0, 3, u8::try_from(name.len()).unwrap()];
+        req.extend_from_slice(name);
         req.extend_from_slice(&echo.to_be_bytes());
         c.write_all(&req).await.unwrap();
         let mut reply = [0u8; 12];

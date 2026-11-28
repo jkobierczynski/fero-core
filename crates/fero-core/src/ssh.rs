@@ -495,7 +495,17 @@ impl client::Handler for Handler {
                 },
                 Ok(()),
             ),
-            client::DisconnectReason::Error(e) => (SessionEnd::Lost(e.to_string()), Err(e)),
+            client::DisconnectReason::Error(e) => {
+                let why = match &e {
+                    Error::Ssh(russh::Error::KeepaliveTimeout) => {
+                        "the server stopped answering keepalives".to_owned()
+                    }
+                    Error::Ssh(russh::Error::InactivityTimeout) => "inactivity timeout".to_owned(),
+                    Error::Ssh(russh::Error::IO(io)) | Error::Io(io) => io.to_string(),
+                    other => other.to_string(),
+                };
+                (SessionEnd::Lost(why), Err(e))
+            }
         };
         if let Ok(mut s) = self.shared.lock() {
             s.end.get_or_insert(end);

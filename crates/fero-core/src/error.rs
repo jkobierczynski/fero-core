@@ -127,6 +127,16 @@ pub enum Error {
 }
 
 impl Error {
+    /// The kind of the underlying I/O error, if this is one (also inside
+    /// an SSH transport error), for short messages.
+    #[must_use]
+    pub fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Error::Io(e) | Error::Ssh(russh::Error::IO(e)) => Some(e.kind()),
+            _ => None,
+        }
+    }
+
     /// Whether trying again later may work: the network, the server not
     /// answering or refusing connections, a jump host that could not
     /// reach the next hop. Host key problems, refused logins, policy and
@@ -185,6 +195,10 @@ mod tests {
             .is_transient()
         );
         assert!(Error::Ssh(russh::Error::KeepaliveTimeout).is_transient());
+        assert_eq!(
+            Error::Ssh(russh::Error::IO(io::ErrorKind::ConnectionRefused.into())).io_kind(),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
         assert!(
             !Error::HostKeyChanged {
                 host: "h".into(),

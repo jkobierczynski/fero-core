@@ -514,7 +514,13 @@ fn agent_authentication() {
         let mut cmd = std::process::Command::new(support::agent_add_tool(&sshd.sshd));
         #[cfg(unix)]
         cmd.env("SSH_AUTH_SOCK", &_guard.1);
-        let out = cmd.arg(key).output().expect("run ssh-add");
+        // Fail instead of prompting if a passphrase were ever needed.
+        let out = cmd
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .stdin(std::process::Stdio::null())
+            .arg(key)
+            .output()
+            .expect("run ssh-add");
         assert!(out.status.success(), "ssh-add failed: {out:?}");
     }
 

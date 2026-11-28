@@ -70,6 +70,11 @@ pub struct Profile {
     /// Keepalive interval in seconds; 0 turns keepalives off.
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u32,
+    /// Attach to (or create) this tmux session in control mode on connect,
+    /// so tmux windows and panes become tabs and splits, and a reconnect
+    /// reattaches. Empty: start a normal shell.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tmux_session: String,
 }
 
 fn default_port() -> u16 {
@@ -107,6 +112,10 @@ pub enum ProfileError {
     /// A key-file profile without a path.
     #[error("no key file given")]
     EmptyKeyPath,
+    /// The tmux session name has characters other than letters, digits,
+    /// `-` and `_`.
+    #[error("a tmux session name may only use letters, digits, - and _")]
+    InvalidTmuxSession,
 }
 
 impl Profile {
@@ -124,6 +133,7 @@ impl Profile {
             auth: AuthPreference::Agent,
             allow_rsa_sha2: false,
             keepalive_secs: default_keepalive(),
+            tmux_session: String::new(),
         }
     }
 
@@ -164,7 +174,25 @@ impl Profile {
         {
             return Err(ProfileError::EmptyKeyPath);
         }
+        if !self
+            .tmux_session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ProfileError::InvalidTmuxSession);
+        }
         Ok(())
+    }
+
+    /// The remote command that attaches to [`Profile::tmux_session`] in
+    /// control mode, creating the session if needed; `None` for a normal
+    /// shell. Only valid names (see [`Profile::validate`]) give a command,
+    /// so nothing needs quoting.
+    #[must_use]
+    pub fn tmux_command(&self) -> Option<String> {
+        let name = self.tmux_session.trim();
+        (!name.is_empty() && self.validate().is_ok())
+            .then(|| format!("tmux -CC new-session -A -s {name}"))
     }
 
     /// `user@host` or `user@host:port`, for display.
@@ -357,6 +385,16 @@ mod tests {
         let mut p = Profile::new("n", " h ", "u");
         p.port = 2222;
         p.keepalive_secs = 0;
+        assert_eq!(p.tmux_command(), None);
+        p.tmux_session = "work_1".into();
+        assert_eq!(
+            p.tmux_command().as_deref(),
+            Some("tmux -CC new-session -A -s work_1")
+        );
+        p.tmux_session = "x; rm -rf ~".into();
+        assert_eq!(p.validate(), Err(ProfileError::InvalidTmuxSession));
+        assert_eq!(p.tmux_command(), None);
+        p.tmux_session.clear();
         let o = p.connect_options();
         assert_eq!((o.host.as_str(), o.port, o.user.as_str()), ("h", 2222, "u"));
         assert_eq!(o.keepalive_interval, None);

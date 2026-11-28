@@ -20,7 +20,7 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 | `traits`   | storage, secrets, network connector and agent abstractions | phase 1, 3 |
 | `sanitize` | cleaning untrusted server strings for display              | phase 1 |
 | `sftp`     | russh-sftp: browsing, transfers with progress and resume  | phase 4 |
-| `tmux`     | tmux control-mode client                                   | phase 5 |
+| `tmux`     | tmux control mode (`tmux -CC`, tmux 3.0+): windows, layouts, panes | phase 5 |
 | `config`   | session/profile model (serde)                              | phase 3 |
 
 Port forwarding, secrets and clock traits follow when a feature needs them.

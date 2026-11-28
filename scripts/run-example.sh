@@ -8,20 +8,22 @@ set -euo pipefail
 
 SSHD=${1:-${FERO_TEST_SSHD:-}}
 if [ -z "$SSHD" ]; then
-  for c in /usr/sbin/sshd /usr/bin/sshd "/c/Program Files/Git/usr/bin/sshd.exe"; do
+  for c in /usr/sbin/sshd /c/Windows/System32/OpenSSH/sshd.exe /usr/bin/sshd; do
     [ -x "$c" ] && SSHD=$c && break
   done
 fi
 [ -n "$SSHD" ] || { echo "no sshd found" >&2; exit 1; }
+if command -v cygpath >/dev/null; then SSHD=$(cygpath -u "$SSHD"); fi
+echo "using sshd: $SSHD"
 BIN=$(dirname "$SSHD")
 KEYGEN=$BIN/ssh-keygen; [ -x "$KEYGEN" ] || KEYGEN=$(command -v ssh-keygen)
 
 D=$(mktemp -d)
 if command -v cygpath >/dev/null; then DM=$(cygpath -m "$D"); else DM=$D; fi
-trap '[ -f "$D/pid" ] && kill "$(cat "$D/pid")" 2>/dev/null; rm -rf "$D"' EXIT
+trap '[ -f "$D/bgpid" ] && kill "$(cat "$D/bgpid")" 2>/dev/null; rm -rf "$D"' EXIT
 
-"$KEYGEN" -q -t ed25519 -N '' -C host -f "$D/host"
-"$KEYGEN" -q -t ed25519 -N '' -C user -f "$D/user"
+"$KEYGEN" -q -t ed25519 -N '' -C host -f "$DM/host"
+"$KEYGEN" -q -t ed25519 -N '' -C user -f "$DM/user"
 cp "$D/user.pub" "$D/authorized_keys"
 PORT=$(( 20000 + RANDOM % 20000 ))
 {
@@ -29,14 +31,14 @@ PORT=$(( 20000 + RANDOM % 20000 ))
   echo "ListenAddress 127.0.0.1"
   echo "HostKey $DM/host"
   echo "AuthorizedKeysFile $DM/authorized_keys"
-  echo "PidFile $DM/pid"
+  echo "PidFile $DM/sshd.pid"
   echo "StrictModes no"
   echo "PasswordAuthentication no"
   echo "KbdInteractiveAuthentication no"
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) echo "UsePAM no";; esac
 } > "$D/sshd_config"
 "$SSHD" -D -e -f "$DM/sshd_config" 2> "$D/sshd.log" &
-echo $! > "$D/pid"
+echo $! > "$D/bgpid"
 for _ in $(seq 1 100); do
   (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break
   sleep 0.1

@@ -50,8 +50,8 @@ fn find_sshd() -> Option<PathBuf> {
     }
     let candidates: &[&str] = if cfg!(windows) {
         &[
-            r"C:\Program Files\Git\usr\bin\sshd.exe",
             r"C:\Windows\System32\OpenSSH\sshd.exe",
+            r"C:\Program Files\Git\usr\bin\sshd.exe",
         ]
     } else {
         &["/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd"]
@@ -185,6 +185,7 @@ impl Sshd {
             eprintln!("skipping: no sshd found (set FERO_TEST_SSHD)");
             return None;
         };
+        eprintln!("using sshd: {}", sshd.display());
         let dir = TempDir::new("sshd");
         let d = &dir.0;
         let host = keygen(&sshd, d, "host", opts.host_key);

@@ -57,6 +57,11 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
     -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$DM/known_hosts" \
     "$(whoami)@127.0.0.1" "uname -a" 2>&1 | od -c | head -20 || true
   echo "--- end stock ssh.exe"
+  echo "--- Git for Windows ssh binaries:"; ls "/c/Program Files/Git/usr/bin/" | grep -i ssh || true
+  echo "--- stock ssh.exe -tt with shell: uname -a; sleep 1"
+  /c/Windows/System32/OpenSSH/ssh.exe -tt -i "$DM/user" -p "$PORT" \
+    -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$DM/known_hosts" \
+    "$(whoami)@127.0.0.1" "uname -a; sleep 1" 2>&1 | od -c | head -20 || true
   COMMAND="uname -a; sleep 1"
   ;;
 esac

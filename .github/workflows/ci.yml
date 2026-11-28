@@ -98,6 +98,7 @@ jobs:
           fi
 
       - name: headless example against sshd
+        if: success() || failure()
         shell: bash
         timeout-minutes: 10
         run: |

@@ -105,6 +105,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -186,73 +189,91 @@ impl Sshd {
             return None;
         };
         eprintln!("using sshd: {}", sshd.display());
-        let dir = TempDir::new("sshd");
-        let d = &dir.0;
+        let mut dir = TempDir::new("sshd");
+        let d = dir.0.clone();
+        let d = &d;
         let host = keygen(&sshd, d, "host", opts.host_key);
         let user_key_path = keygen(&sshd, d, "user", opts.user_key);
         std::fs::copy(d.join("user.pub"), d.join("authorized_keys")).unwrap();
 
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let config = d.join("sshd_config");
-        std::fs::write(
-            &config,
-            format!(
-                "Port {port}\n\
-                 ListenAddress 127.0.0.1\n\
-                 HostKey {host}\n\
-                 AuthorizedKeysFile {ak}\n\
-                 PidFile {pid}\n\
-                 StrictModes no\n\
-                 PubkeyAuthentication yes\n\
-                 PasswordAuthentication no\n\
-                 KbdInteractiveAuthentication no\n\
-                 LogLevel VERBOSE\n\
-                 {pam}\
-                 {extra}\n",
-                host = cfg_path(&host),
-                ak = cfg_path(&d.join("authorized_keys")),
-                pid = cfg_path(&d.join("sshd.pid")),
-                pam = if cfg!(windows) { "" } else { "UsePAM no\n" },
-                extra = opts.extra_config,
-            ),
-        )
-        .unwrap();
-        let log = d.join("sshd.log");
-        let child = Command::new(&sshd)
-            .arg("-D")
-            .arg("-e")
-            .arg("-f")
-            .arg(cfg_path(&config))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .expect("spawn sshd");
-        let mut s = Self {
-            child,
-            sshd,
-            port,
-            user: current_user(),
-            host_pub: read(&d.join("host.pub")).trim().to_owned(),
-            user_key_path,
-            log,
-            dir,
-        };
-        s.wait_ready();
-        Some(s)
+        let host_pub = read(&d.join("host.pub")).trim().to_owned();
+        let user = current_user();
+        // Picking a free port and binding it in sshd is racy when tests run
+        // in parallel, so retry with a new port if this sshd does not come up.
+        for _attempt in 0..5 {
+            let port = {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let config = d.join("sshd_config");
+            std::fs::write(
+                &config,
+                format!(
+                    "Port {port}\n\
+                     ListenAddress 127.0.0.1\n\
+                     HostKey {host}\n\
+                     AuthorizedKeysFile {ak}\n\
+                     PidFile {pid}\n\
+                     StrictModes no\n\
+                     PubkeyAuthentication yes\n\
+                     PasswordAuthentication no\n\
+                     KbdInteractiveAuthentication no\n\
+                     LogLevel VERBOSE\n\
+                     {pam}\
+                     {extra}\n",
+                    host = cfg_path(&host),
+                    ak = cfg_path(&d.join("authorized_keys")),
+                    pid = cfg_path(&d.join("sshd.pid")),
+                    pam = if cfg!(windows) { "" } else { "UsePAM no\n" },
+                    extra = opts.extra_config,
+                ),
+            )
+            .unwrap();
+            let log = d.join("sshd.log");
+            let child = Command::new(&sshd)
+                .arg("-D")
+                .arg("-e")
+                .arg("-f")
+                .arg(cfg_path(&config))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .expect("spawn sshd");
+            let mut s = Self {
+                child,
+                sshd: sshd.clone(),
+                port,
+                user: user.clone(),
+                host_pub: host_pub.clone(),
+                user_key_path: user_key_path.clone(),
+                log,
+                dir,
+            };
+            if s.wait_ready() {
+                return Some(s);
+            }
+            eprintln!(
+                "sshd did not come up on port {port}, retrying:\n{}",
+                s.log()
+            );
+            // Take the directory back so it is not removed with `s`.
+            dir = std::mem::replace(&mut s.dir, TempDir(PathBuf::new()));
+        }
+        panic!("sshd failed to start five times");
     }
 
-    fn wait_ready(&mut self) {
+    /// Wait until this sshd logs that it listens on our port. Returns
+    /// `false` if it exited (for example because the port was taken).
+    fn wait_ready(&mut self) -> bool {
+        let ready = format!("Server listening on 127.0.0.1 port {}", self.port);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("sshd exited with {status}:\n{}", self.log());
+            if self.child.try_wait().unwrap().is_some() {
+                return false;
             }
-            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
-                return;
+            if self.log().contains(&ready) && TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+                return true;
             }
             assert!(
                 Instant::now() < deadline,

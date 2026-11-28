@@ -314,21 +314,45 @@ fn exec_with_pty_renders_colours_into_the_grid() {
             .await
             .unwrap();
         let mut term = Terminal::new(120, 10, TerminalSettings::default());
+        let mut raw = Vec::new();
         let mut status = None;
         while let Some(ev) = ch.next_event().await {
             match ev {
-                ChannelEvent::Data(d) => term.advance(&d),
+                ChannelEvent::Data(d) => {
+                    raw.extend_from_slice(&d);
+                    term.advance(&d);
+                }
                 ChannelEvent::ExitStatus(c) => status = Some(c),
                 _ => {}
             }
         }
-        assert_eq!(status, Some(0));
+        let context = format!(
+            "screen:\n{}\nraw: {:?}",
+            term.screen_text(),
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(status, Some(0), "{context}");
+        // Windows' ConPTY repaints the screen with its own escape stream, so
+        // look for the line instead of assuming it is the first one.
         let lines = term.screen_lines();
-        assert_eq!(lines[0], "red true");
-        assert!(!lines[1].is_empty(), "uname output missing");
-        let row = &term.term().grid()[Line(0)];
-        assert_eq!(row[Column(0)].fg, Color::Named(NamedColor::Red));
-        assert!(matches!(row[Column(4)].fg, Color::Spec(c) if (c.r, c.g, c.b) == (10, 20, 30)));
+        let row = lines
+            .iter()
+            .position(|l| l == "red true")
+            .unwrap_or_else(|| panic!("no 'red true' line; {context}"));
+        assert!(
+            lines.iter().skip(row + 1).any(|l| !l.is_empty()),
+            "uname output missing; {context}"
+        );
+        let cells = &term.term().grid()[Line(i32::try_from(row).unwrap())];
+        assert_eq!(
+            cells[Column(0)].fg,
+            Color::Named(NamedColor::Red),
+            "{context}"
+        );
+        assert!(
+            matches!(cells[Column(4)].fg, Color::Spec(c) if (c.r, c.g, c.b) == (10, 20, 30)),
+            "{context}"
+        );
     });
 }
 

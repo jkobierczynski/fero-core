@@ -47,10 +47,24 @@ done
 # Trust the host key through a known_hosts file, as a real user would.
 echo "[127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/host.pub")" > "$D/known_hosts"
 
+COMMAND="uname -a"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+  # Win32-OpenSSH's ConPTY drops the output of a PTY command that exits
+  # immediately. Show that the stock OpenSSH client sees the same, then
+  # give ConPTY a moment to flush.
+  echo "--- stock ssh.exe -tt, same server, command 'uname -a':"
+  /c/Windows/System32/OpenSSH/ssh.exe -tt -i "$DM/user" -p "$PORT" \
+    -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$DM/known_hosts" \
+    "$(whoami)@127.0.0.1" "uname -a" 2>&1 | od -c | head -20 || true
+  echo "--- end stock ssh.exe"
+  COMMAND="uname -a; sleep 1"
+  ;;
+esac
+
 cargo run -q --locked --example headless -- \
   --host 127.0.0.1 --port "$PORT" --user "$(whoami)" \
   --key "$DM/user" --known-hosts "$DM/known_hosts" \
-  --command "uname -a" --cols 100 --rows 6 | tee "$D/out.txt"
+  --command "$COMMAND" --cols 100 --rows 6 | tee "$D/out.txt"
 
 grep -qiE "linux|darwin|mingw|msys|cygwin" "$D/out.txt" || { echo "uname output not found in grid" >&2; cat "$D/sshd.log" >&2; exit 1; }
 echo "OK: headless example printed the screen grid"

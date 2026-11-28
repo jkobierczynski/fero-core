@@ -304,8 +304,11 @@ fn exec_with_pty_renders_colours_into_the_grid() {
         // Win32-OpenSSH (the Windows test server) rebuilds the command line
         // for `bash -c` and mangles quotes and backslashes, so there the same
         // escape sequences are sent base64-encoded.
+        // Its ConPTY also drops the output of a command that exits right
+        // away (the stock ssh.exe client sees the same, see
+        // scripts/run-example.sh), so wait a moment before exiting.
         let command = if cfg!(windows) {
-            "echo G1szMW1yZWQbWzBtIBtbMzg7MjsxMDsyMDszMG10cnVlG1swbQo= | base64 -d; uname -a"
+            "echo G1szMW1yZWQbWzBtIBtbMzg7MjsxMDsyMDszMG10cnVlG1swbQo= | base64 -d; uname -a; sleep 1"
         } else {
             r"printf '\033[31mred\033[0m \033[38;2;10;20;30mtrue\033[0m\n'; uname -a"
         };

@@ -85,7 +85,9 @@ jobs:
           set -o pipefail
           if ! cargo test --workspace --locked 2>&1 | tee test.log; then
             # Logs need a token to read; surface the failure as an annotation.
-            msg=$(grep -vE '^\s*$' test.log | tail -n 150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            # Only the failure reports (with sshd logs), not the passing tests.
+            msg=$(sed -n '/^failures:/,$p' test.log | grep -vE '^\s*$' | head -n 300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            [ -n "$msg" ] || msg=$(tail -n 100 test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
             echo "::error title=cargo test failed (${{ matrix.os }})::${msg}"
             exit 1
           fi

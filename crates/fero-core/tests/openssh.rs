@@ -47,9 +47,23 @@ fn exec_with_key_collects_output_and_status() {
             "{n:?}"
         );
         eprintln!("negotiated: {n:?}");
+        let shell = s
+            .exec("echo \"shell=$0 SHELL=$SHELL\"; uname -a")
+            .await
+            .unwrap();
+        eprintln!(
+            "remote shell: {:?} / {:?} / {:?}",
+            String::from_utf8_lossy(&shell.stdout),
+            String::from_utf8_lossy(&shell.stderr),
+            shell.exit_status
+        );
         let out = s.exec("echo hello; echo oops >&2; exit 3").await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), "hello");
-        assert_eq!(String::from_utf8_lossy(&out.stderr).trim_end(), "oops");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(stdout.trim_end(), "hello", "stderr: {stderr:?}, {out:?}");
+        assert_eq!(stderr.trim_end(), "oops");
         assert_eq!(out.exit_status, Some(3));
         s.disconnect().await.unwrap();
     });

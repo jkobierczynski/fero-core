@@ -15,6 +15,7 @@
 //! traits. See the README for the full list of requirements.
 
 pub mod error;
+pub mod hostkeys;
 pub mod sanitize;
 pub mod traits;
 

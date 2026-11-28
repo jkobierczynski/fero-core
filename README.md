@@ -6,15 +6,15 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 (cross-platform) and [FeroSSH](https://github.com/jkobierczynski/FeroSSH)
 (Windows, Win32, AppContainer).
 
-> **Status:** phase 6. SSH connections, authentication, host key
+> **Status:** phase 7. SSH connections, authentication, host key
 > verification, PTY/exec channels, the terminal grid, SFTP, tmux control
-> mode and jump hosts work. Pre-release: the API will still change.
+> mode, jump hosts and port forwarding work. Pre-release: the API will still change.
 
 ## Modules
 
 | Module     | Purpose                                                    | Status  |
 |------------|------------------------------------------------------------|---------|
-| `ssh`      | russh-based connections, auth, channels; tunnels (`direct-tcpip`) and jump hosts (`Session::connect_via`) | phase 1, 6 |
+| `ssh`      | russh-based connections, auth, channels; tunnels (`direct-tcpip`), jump hosts (`Session::connect_via`) and remote forwards (`tcpip-forward`) | phase 1, 6, 7 |
 | `hostkeys` | `known_hosts` handling, strict verification                | phase 1 |
 | `term`     | VT parsing and screen grid (alacritty_terminal)            | phase 1 |
 | `traits`   | storage, secrets, network connector and agent abstractions | phase 1, 3 |
@@ -22,8 +22,8 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 | `sftp`     | russh-sftp: browsing, transfers with progress and resume  | phase 4 |
 | `tmux`     | tmux control mode (`tmux -CC`, tmux 3.0+): windows, layouts, panes | phase 5 |
 | `config`   | session/profile model (serde), jump host routes             | phase 3, 6 |
+| `forward`  | port forward model, SOCKS 4/5 handshake, stream copying    | phase 7 |
 
-Port forwarding follows in phase 7.
 
 ## Security defaults
 

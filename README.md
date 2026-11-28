@@ -17,11 +17,11 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 | `ssh`      | russh-based connections, auth, channels                    | phase 1 |
 | `hostkeys` | `known_hosts` handling, strict verification                | phase 1 |
 | `term`     | VT parsing and screen grid (alacritty_terminal)            | phase 1 |
-| `traits`   | storage, network connector and agent abstractions          | phase 1 |
+| `traits`   | storage, secrets, network connector and agent abstractions | phase 1, 3 |
 | `sanitize` | cleaning untrusted server strings for display              | phase 1 |
 | `sftp`     | russh-sftp, transfers with resume and progress             | phase 4 |
 | `tmux`     | tmux control-mode client                                   | phase 5 |
-| `config`   | session/profile model (serde)                              | later   |
+| `config`   | session/profile model (serde)                              | phase 3 |
 
 Port forwarding, secrets and clock traits follow when a feature needs them.
 

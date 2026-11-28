@@ -3,10 +3,11 @@
 
 //! `fero-core`: the shared SSH core library for FeroShell and FeroSSH.
 //!
+//! - [`config`]: saved session profiles (serde model)
 //! - [`ssh`]: connections, host key verification, authentication, channels
 //! - [`hostkeys`]: `known_hosts` parsing and strict verification
 //! - [`term`]: VT parsing and screen grid (`alacritty_terminal`)
-//! - [`traits`]: storage, network connector and agent abstractions
+//! - [`traits`]: storage, secrets, network connector and agent abstractions
 //! - [`sanitize`]: cleaning untrusted strings from the server
 //!
 //! This crate must stay usable inside a Windows AppContainer: no UI
@@ -14,6 +15,7 @@
 //! networking, storage and agent access only through caller-provided
 //! traits. See the README for the full list of requirements.
 
+pub mod config;
 pub mod error;
 pub mod hostkeys;
 pub mod sanitize;

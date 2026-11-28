@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! Session profiles: the saved connections both apps show in their session
+//! managers.
+//!
+//! This module only defines the model and its `serde` representation. Where
+//! the list is stored is up to the application, through
+//! [`Storage`](crate::traits::Storage) with
+//! [`StorageKey::Profiles`](crate::traits::StorageKey::Profiles). Passwords
+//! are never part of a profile; secrets live in a
+//! [`Secrets`](crate::traits::Secrets) store.
+//!
+//! Unknown fields are ignored when reading, so a profile list written by a
+//! newer version still loads.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ssh::{AlgorithmPolicy, ConnectOptions};
+
+/// How a profile authenticates first. If that fails and the server offers
+/// them, the application may fall back to keyboard-interactive or password
+/// prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum AuthPreference {
+    /// The system SSH agent.
+    #[default]
+    Agent,
+    /// A private key file. `path` is exactly what the user entered (it may
+    /// start with `~`); the application resolves it.
+    KeyFile {
+        /// Path to the private key.
+        path: String,
+    },
+    /// Ask for a password on every connect. It is never stored.
+    Password,
+    /// Keyboard-interactive (one-time codes, PAM prompts).
+    KeyboardInteractive,
+}
+
+/// One saved connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Profile {
+    /// Stable identifier, see [`Profile::new_id`].
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Optional group (folder) in the session manager.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// Host name or address.
+    pub host: String,
+    /// TCP port.
+    #[serde(default = "default_port")]
+    pub port: u16,
+    /// Remote user name.
+    pub user: String,
+    /// First authentication method to try.
+    #[serde(default)]
+    pub auth: AuthPreference,
+    /// Allow RSA keys with SHA-2 signatures (rsa-sha2-256/512). Off by
+    /// default; `ssh-rsa` with SHA-1 is never allowed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_rsa_sha2: bool,
+    /// Keepalive interval in seconds; 0 turns keepalives off.
+    #[serde(default = "default_keepalive")]
+    pub keepalive_secs: u32,
+}
+
+fn default_port() -> u16 {
+    22
+}
+
+fn default_keepalive() -> u32 {
+    30
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Why a profile is not usable.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProfileError {
+    /// The host is empty.
+    #[error("the host is empty")]
+    EmptyHost,
+    /// The host contains whitespace, control characters or starts with `-`.
+    #[error("the host name is not valid")]
+    InvalidHost,
+    /// The user name is empty.
+    #[error("the user name is empty")]
+    EmptyUser,
+    /// The user name contains control characters.
+    #[error("the user name is not valid")]
+    InvalidUser,
+    /// Port 0.
+    #[error("the port must be between 1 and 65535")]
+    InvalidPort,
+    /// A key-file profile without a path.
+    #[error("no key file given")]
+    EmptyKeyPath,
+}
+
+impl Profile {
+    /// A new profile with a fresh id, port 22, agent authentication and a
+    /// 30-second keepalive.
+    #[must_use]
+    pub fn new(name: impl Into<String>, host: impl Into<String>, user: impl Into<String>) -> Self {
+        Self {
+            id: Self::new_id(),
+            name: name.into(),
+            group: String::new(),
+            host: host.into(),
+            port: 22,
+            user: user.into(),
+            auth: AuthPreference::Agent,
+            allow_rsa_sha2: false,
+            keepalive_secs: default_keepalive(),
+        }
+    }
+
+    /// A random 128-bit identifier as 32 hex digits.
+    ///
+    /// # Panics
+    /// If the operating system's random number generator fails.
+    #[must_use]
+    pub fn new_id() -> String {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).expect("OS random number generator");
+        data_encoding::HEXLOWER.encode(&b)
+    }
+
+    /// Check the fields a connection needs.
+    ///
+    /// # Errors
+    /// The first problem found.
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err(ProfileError::EmptyHost);
+        }
+        if host.starts_with('-') || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ProfileError::InvalidHost);
+        }
+        if self.user.trim().is_empty() {
+            return Err(ProfileError::EmptyUser);
+        }
+        if self.user.chars().any(char::is_control) {
+            return Err(ProfileError::InvalidUser);
+        }
+        if self.port == 0 {
+            return Err(ProfileError::InvalidPort);
+        }
+        if let AuthPreference::KeyFile { path } = &self.auth
+            && path.trim().is_empty()
+        {
+            return Err(ProfileError::EmptyKeyPath);
+        }
+        Ok(())
+    }
+
+    /// `user@host` or `user@host:port`, for display.
+    #[must_use]
+    pub fn destination(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user.trim(), self.host.trim())
+        } else {
+            format!("{}@{}:{}", self.user.trim(), self.host.trim(), self.port)
+        }
+    }
+
+    /// Connection options for this profile.
+    #[must_use]
+    pub fn connect_options(&self) -> ConnectOptions {
+        let mut o = ConnectOptions::new(self.host.trim(), self.port, self.user.trim())
+            .with_algorithms(AlgorithmPolicy::default().with_rsa_sha2(self.allow_rsa_sha2));
+        o.keepalive_interval =
+            (self.keepalive_secs > 0).then(|| Duration::from_secs(u64::from(self.keepalive_secs)));
+        o
+    }
+
+    /// Parse `user@host`, `user@host:port`, `host` or `[v6addr]:port` (as
+    /// typed into a quick-connect box). `default_user` is used when no user
+    /// is given. The result is not validated.
+    #[must_use]
+    pub fn parse_destination(input: &str, default_user: &str) -> Self {
+        let input = input.trim();
+        let (user, rest) = match input.rsplit_once('@') {
+            Some((u, r)) => (u.to_owned(), r),
+            None => (default_user.to_owned(), input),
+        };
+        let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((h, tail)) => (
+                    h.to_owned(),
+                    tail.strip_prefix(':').and_then(|p| p.parse().ok()),
+                ),
+                None => (rest.to_owned(), None),
+            }
+        } else {
+            match rest.rsplit_once(':') {
+                // A single colon: host:port. More colons: a bare IPv6 address.
+                Some((h, p)) if !h.contains(':') => (h.to_owned(), p.parse().ok()),
+                _ => (rest.to_owned(), None),
+            }
+        };
+        let mut profile = Self::new(input, host, user);
+        profile.port = port.unwrap_or(22);
+        profile
+    }
+}
+
+/// The saved profiles, in display order.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProfileList {
+    /// Format version, for future migrations.
+    #[serde(default = "current_version")]
+    pub version: u32,
+    /// The profiles.
+    #[serde(default, rename = "profile")]
+    pub profiles: Vec<Profile>,
+}
+
+fn current_version() -> u32 {
+    1
+}
+
+impl ProfileList {
+    /// An empty list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            version: current_version(),
+            profiles: Vec::new(),
+        }
+    }
+
+    /// The profile with this id.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Replace the profile with the same id, or append it.
+    pub fn upsert(&mut self, profile: Profile) {
+        match self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            Some(p) => *p = profile,
+            None => self.profiles.push(profile),
+        }
+    }
+
+    /// Remove the profile with this id. Returns it if it existed.
+    pub fn remove(&mut self, id: &str) -> Option<Profile> {
+        let i = self.profiles.iter().position(|p| p.id == id)?;
+        Some(self.profiles.remove(i))
+    }
+
+    /// Group names in first-seen order (the empty group first if used).
+    #[must_use]
+    pub fn groups(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        if self.profiles.iter().any(|p| p.group.is_empty()) {
+            out.push("");
+        }
+        for p in &self.profiles {
+            if !p.group.is_empty() && !out.contains(&p.group.as_str()) {
+                out.push(&p.group);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_round_trip_and_defaults() {
+        let mut list = ProfileList::new();
+        let mut p = Profile::new("web", "web.example.org", "jurgen");
+        p.auth = AuthPreference::KeyFile {
+            path: "~/.ssh/id_ed25519".into(),
+        };
+        p.group = "prod".into();
+        list.upsert(p.clone());
+        let text = toml::to_string(&list).unwrap();
+        assert!(text.contains("method = \"key-file\""), "{text}");
+        assert!(!text.contains("allow_rsa_sha2"), "{text}");
+        let back: ProfileList = toml::from_str(&text).unwrap();
+        assert_eq!(back, list);
+
+        // Minimal hand-written entry; unknown fields are ignored.
+        let minimal: ProfileList = toml::from_str(
+            "[[profile]]\nid = \"x\"\nname = \"n\"\nhost = \"h\"\nuser = \"u\"\nfuture = 1\n",
+        )
+        .unwrap();
+        let m = &minimal.profiles[0];
+        assert_eq!((m.port, m.keepalive_secs), (22, 30));
+        assert_eq!(m.auth, AuthPreference::Agent);
+        assert!(!m.allow_rsa_sha2);
+        assert_eq!(minimal.version, 1);
+    }
+
+    #[test]
+    fn ids_are_unique_hex() {
+        let (a, b) = (Profile::new_id(), Profile::new_id());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn validation() {
+        let ok = Profile::new("n", "host", "user");
+        assert_eq!(ok.validate(), Ok(()));
+        let with = |f: fn(&mut Profile)| {
+            let mut p = ok.clone();
+            f(&mut p);
+            p.validate()
+        };
+        assert_eq!(with(|p| p.host = " ".into()), Err(ProfileError::EmptyHost));
+        assert_eq!(
+            with(|p| p.host = "-oProxyCommand=x".into()),
+            Err(ProfileError::InvalidHost)
+        );
+        assert_eq!(
+            with(|p| p.host = "a b".into()),
+            Err(ProfileError::InvalidHost)
+        );
+        assert_eq!(
+            with(|p| p.user = String::new()),
+            Err(ProfileError::EmptyUser)
+        );
+        assert_eq!(
+            with(|p| p.user = "a\nb".into()),
+            Err(ProfileError::InvalidUser)
+        );
+        assert_eq!(with(|p| p.port = 0), Err(ProfileError::InvalidPort));
+        assert_eq!(
+            with(|p| p.auth = AuthPreference::KeyFile { path: " ".into() }),
+            Err(ProfileError::EmptyKeyPath)
+        );
+    }
+
+    #[test]
+    fn connect_options_follow_the_profile() {
+        let mut p = Profile::new("n", " h ", "u");
+        p.port = 2222;
+        p.keepalive_secs = 0;
+        let o = p.connect_options();
+        assert_eq!((o.host.as_str(), o.port, o.user.as_str()), ("h", 2222, "u"));
+        assert_eq!(o.keepalive_interval, None);
+        assert_eq!(p.destination(), "u@h:2222");
+    }
+
+    #[test]
+    fn parse_destination() {
+        let p = Profile::parse_destination("root@db1:2200", "me");
+        assert_eq!(
+            (p.user.as_str(), p.host.as_str(), p.port),
+            ("root", "db1", 2200)
+        );
+        let p = Profile::parse_destination("db1", "me");
+        assert_eq!(
+            (p.user.as_str(), p.host.as_str(), p.port),
+            ("me", "db1", 22)
+        );
+        let p = Profile::parse_destination("a@[::1]:2022", "me");
+        assert_eq!((p.host.as_str(), p.port), ("::1", 2022));
+        let p = Profile::parse_destination("fe80::1", "me");
+        assert_eq!((p.host.as_str(), p.port), ("fe80::1", 22));
+        // The last @ separates the user (user names may contain @).
+        let p = Profile::parse_destination("a@corp@h", "me");
+        assert_eq!((p.user.as_str(), p.host.as_str()), ("a@corp", "h"));
+    }
+
+    #[test]
+    fn list_operations() {
+        let mut l = ProfileList::new();
+        let mut a = Profile::new("a", "h", "u");
+        let b = Profile::new("b", "h", "u");
+        a.group = "g".into();
+        l.upsert(a.clone());
+        l.upsert(b.clone());
+        assert_eq!(l.groups(), vec!["", "g"]);
+        a.name = "a2".into();
+        l.upsert(a.clone());
+        assert_eq!(l.profiles.len(), 2);
+        assert_eq!(l.get(&a.id).unwrap().name, "a2");
+        assert_eq!(l.remove(&b.id).unwrap().name, "b");
+        assert!(l.remove(&b.id).is_none());
+    }
+}

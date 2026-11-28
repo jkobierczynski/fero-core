@@ -70,6 +70,47 @@ pub fn multi_line(input: &str) -> String {
         .collect()
 }
 
+/// Names Windows refuses as file names (with or without an extension).
+const WINDOWS_RESERVED: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Turn a file name from the server into a safe name for a local file, or
+/// `None` if nothing usable is left.
+///
+/// A malicious server can send names like `../../.bashrc`, `/etc/passwd`,
+/// `C:\x` or names with control characters. The result is a single path
+/// component on every OS: separators (`/`, `\`) and the characters Windows
+/// forbids (`<>:"|?*`) become `_`, dangerous characters are removed,
+/// trailing dots and spaces (stripped by Windows) are removed, `.` and `..`
+/// are rejected, reserved Windows device names get a `_` prefix, and the
+/// length is capped at 200 characters.
+#[must_use]
+pub fn local_file_name(name: &str) -> Option<String> {
+    let mut out: String = name
+        .chars()
+        .filter(|&c| !is_dangerous(c))
+        .map(|c| match c {
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c => c,
+        })
+        .take(200)
+        .collect();
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    let out = out.trim_start().to_owned();
+    if out.is_empty() || out == "." || out == ".." {
+        return None;
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if WINDOWS_RESERVED.contains(&stem.as_str()) {
+        return Some(format!("_{out}"));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +146,46 @@ mod tests {
         let long = "a".repeat(10_000);
         assert_eq!(single_line(&long).chars().count(), MAX_SINGLE_LINE_CHARS);
         assert_eq!(multi_line(&long).chars().count(), MAX_MULTI_LINE_CHARS);
+    }
+
+    #[test]
+    fn local_file_names_cannot_escape() {
+        assert_eq!(local_file_name("report.pdf").as_deref(), Some("report.pdf"));
+        assert_eq!(
+            local_file_name("../../.bashrc").as_deref(),
+            Some(".._.._.bashrc")
+        );
+        assert_eq!(
+            local_file_name("/etc/passwd").as_deref(),
+            Some("_etc_passwd")
+        );
+        assert_eq!(
+            local_file_name("C:\\Windows\\x").as_deref(),
+            Some("C__Windows_x")
+        );
+        assert_eq!(local_file_name(".."), None);
+        assert_eq!(local_file_name("."), None);
+        assert_eq!(local_file_name("..."), None);
+        assert_eq!(local_file_name(""), None);
+        assert_eq!(
+            local_file_name("a\u{202E}gpj.exe").as_deref(),
+            Some("agpj.exe")
+        );
+        assert_eq!(
+            local_file_name("bad\nname\x1b[31m").as_deref(),
+            Some("badname[31m")
+        );
+        assert_eq!(local_file_name("trailing. ").as_deref(), Some("trailing"));
+        assert_eq!(local_file_name("CON").as_deref(), Some("_CON"));
+        assert_eq!(local_file_name("nul.txt").as_deref(), Some("_nul.txt"));
+        assert_eq!(local_file_name(".hidden").as_deref(), Some(".hidden"));
+        assert_eq!(local_file_name(&"x".repeat(500)).unwrap().len(), 200);
+        for evil in ["../x", "a/../../b", "..\\x", "/", "\\"] {
+            let n = local_file_name(evil).unwrap_or_default();
+            assert!(
+                !n.contains('/') && !n.contains('\\') && n != "..",
+                "{evil} -> {n}"
+            );
+        }
     }
 }

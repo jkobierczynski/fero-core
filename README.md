@@ -6,19 +6,78 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 (cross-platform) and [FeroSSH](https://github.com/jkobierczynski/FeroSSH)
 (Windows, Win32, AppContainer).
 
-> **Status:** phase 0 (project setup). No API yet.
+> **Status:** phase 1. SSH connections, authentication, host key
+> verification, PTY/exec channels and the terminal grid work. Pre-release:
+> the API will still change.
 
-## Planned modules
+## Modules
 
-| Module     | Purpose                                                    |
-|------------|------------------------------------------------------------|
-| `ssh`      | russh-based connections, auth, channels, port forwarding   |
-| `sftp`     | russh-sftp, transfers with resume and progress             |
-| `term`     | VT parsing and screen grid (alacritty_terminal)            |
-| `tmux`     | tmux control-mode client                                   |
-| `hostkeys` | `known_hosts` handling, strict verification                |
-| `config`   | session/profile model (serde)                              |
-| `traits`   | storage, secrets, agent, connector and clock abstractions  |
+| Module     | Purpose                                                    | Status  |
+|------------|------------------------------------------------------------|---------|
+| `ssh`      | russh-based connections, auth, channels                    | phase 1 |
+| `hostkeys` | `known_hosts` handling, strict verification                | phase 1 |
+| `term`     | VT parsing and screen grid (alacritty_terminal)            | phase 1 |
+| `traits`   | storage, network connector and agent abstractions          | phase 1 |
+| `sanitize` | cleaning untrusted server strings for display              | phase 1 |
+| `sftp`     | russh-sftp, transfers with resume and progress             | phase 4 |
+| `tmux`     | tmux control-mode client                                   | phase 5 |
+| `config`   | session/profile model (serde)                              | later   |
+
+Port forwarding, secrets and clock traits follow when a feature needs them.
+
+## Security defaults
+
+- Key exchange: `mlkem768x25519-sha256` (post-quantum hybrid),
+  `curve25519-sha256`. Strict KEX (Terrapin countermeasure) is always on.
+- Host keys: ed25519, ECDSA. Ciphers: chacha20-poly1305, AES-256/128-GCM.
+- RSA is off. A profile can opt in to `rsa-sha2-512`/`rsa-sha2-256` for
+  older servers (`AlgorithmPolicy::with_rsa_sha2`). `ssh-rsa` (SHA-1), CBC,
+  CTR, Diffie-Hellman groups and compression are never offered.
+- Host keys: unknown keys go to the application's `HostKeyPolicy` with
+  their SHA-256 fingerprint. A changed key (any recorded key for the host
+  that does not match, including other key types) or an `@revoked` key
+  blocks the connection; the core offers no way around it.
+- New `known_hosts` entries are hashed by default.
+- Server strings (banner, keyboard-interactive prompts, titles) are stripped
+  of control and bidi characters before they reach the UI. OSC 52 clipboard
+  writes are off by default; clipboard reads are never answered.
+- Crypto backend: ring (via russh, `default-features = false`,
+  `features = ["ring", "rsa"]`, same as FeroSSH). `cargo deny` bans
+  aws-lc and OpenSSL crates.
+
+## Example
+
+`examples/headless.rs` connects, runs a command in a PTY and prints the
+rendered screen grid:
+
+```sh
+cargo run --example headless -- --host example.com --user me --agent \
+    --known-hosts ./known_hosts --command "uname -a"
+```
+
+`scripts/run-example.sh` does the same against a throw-away, unprivileged
+local `sshd` (used in CI).
+
+## Tests
+
+```sh
+cargo test --workspace
+```
+
+- Unit tests for `known_hosts` parsing (plain, hashed, wildcards,
+  negation, `@revoked`), algorithm policy, sanitising and the terminal.
+- `tests/openssh.rs` starts an unprivileged OpenSSH `sshd` on a free port
+  (the system one on Linux/macOS, Git for Windows' on Windows) and tests key
+  and agent auth, host key accept/reject/changed/revoked, PTY shell with
+  window change, exec, colours in the grid, and the RSA opt-in. Without an
+  `sshd` these tests are skipped; `FERO_REQUIRE_SSHD=1` (set in CI) makes
+  that a failure. `FERO_TEST_SSHD` points at a specific `sshd`.
+- `tests/auth_methods.rs` tests password and keyboard-interactive auth
+  against an in-process russh server, since an unprivileged `sshd` cannot
+  check passwords.
+
+Test code spawns `sshd`, `ssh-keygen`, `ssh-agent` and `ssh-add`; the
+library itself never spawns processes.
 
 ## Hard requirements
 

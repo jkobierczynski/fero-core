@@ -18,11 +18,14 @@ env:
   CARGO_TERM_COLOR: always
   # Minimum supported macOS is 13 (docs/PROJECT.md §10).
   MACOSX_DEPLOYMENT_TARGET: "13.0"
+  # Integration tests must find a real sshd in CI instead of skipping.
+  FERO_REQUIRE_SSHD: "1"
 
 jobs:
   ci:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          missing=$(git ls-files '*.rs' | while read -r f; do
+          missing=$(git ls-files '*.rs' '*.sh' | while read -r f; do
             head -n 3 "$f" | grep -q 'SPDX-License-Identifier: Apache-2.0' || echo "$f"
           done)
           if [ -n "$missing" ]; then
@@ -64,8 +67,49 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Integration tests use an unprivileged sshd: the system one on Linux and
+      # macOS, the built-in Win32-OpenSSH sshd on Windows. Its default shell is
+      # cmd.exe; point it at Git's bash so the same POSIX test commands run on
+      # every platform. The agent test on Windows uses the OpenSSH agent service.
+      - name: Windows OpenSSH setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value 'C:\Program Files\Git\bin\bash.exe' -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShellCommandOption -Value '-c' -PropertyType String -Force | Out-Null
+          Set-Service ssh-agent -StartupType Manual
+          Start-Service ssh-agent
+          "FERO_TEST_WINDOWS_AGENT=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FERO_TEST_SSHD=C:\Windows\System32\OpenSSH\sshd.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: test
-        run: cargo test --workspace --locked
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --locked 2>&1 | tee test.log; then
+            # Logs need a token to read; surface the failure as an annotation.
+            # Only the failure reports (with sshd logs), not the passing tests.
+            msg=$(sed -n '/^failures:/,$p' test.log | grep -vE '^\s*$' | head -n 300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            [ -n "$msg" ] || msg=$(tail -n 100 test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo test failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+      - name: headless example against sshd
+        if: success() || failure()
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          if ! scripts/run-example.sh 2>&1 | tee example.log; then
+            msg=$(tail -n 80 example.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=headless example failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+          msg=$(sed 's/%/%25/g' example.log | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=headless example (${{ matrix.os }})::${msg}"
 
       - name: audit
         run: cargo audit --deny warnings

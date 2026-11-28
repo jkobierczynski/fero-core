@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! `known_hosts` handling and strict host key verification.
+//!
+//! The database is read and written in OpenSSH `known_hosts` format through
+//! the [`Storage`] trait, so the application decides where it lives.
+//!
+//! Verification is strict:
+//!
+//! - a key marked `@revoked` is always rejected, for every host;
+//! - if the host has recorded keys and the presented key is not one of them,
+//!   the key has **changed** and the connection is blocked. There is no
+//!   "connect anyway" path in the core. (Unlike OpenSSH, this also applies
+//!   when the recorded keys are of a different type; the client prefers the
+//!   recorded key types during negotiation, see
+//!   [`KnownHosts::known_algorithms`].)
+//! - only a host with no recorded key is **unknown**; the application asks
+//!   the user through [`HostKeyPolicy`].
+
+use std::io;
+use std::sync::Arc;
+
+use data_encoding::BASE64;
+use hmac::{Hmac, KeyInit, Mac};
+use russh::keys::ssh_key::{Algorithm, HashAlg, PublicKey};
+use sha1::Sha1;
+
+use crate::traits::{BoxFuture, Storage, StorageKey};
+
+/// SHA-256 fingerprint of a key in OpenSSH format (`SHA256:…`).
+#[must_use]
+pub fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// The name under which a host is recorded: `host` for port 22, otherwise
+/// `[host]:port`, lower-cased as OpenSSH does.
+#[must_use]
+pub fn host_name(host: &str, port: u16) -> String {
+    let host = host.to_ascii_lowercase();
+    if port == 22 {
+        host
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
+/// Result of looking up a presented host key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyStatus {
+    /// The key is recorded for this host.
+    Known,
+    /// Nothing is recorded for this host.
+    Unknown,
+    /// Keys are recorded for this host, and the presented key is not one of them.
+    Changed {
+        /// The keys recorded for this host.
+        recorded: Vec<PublicKey>,
+    },
+    /// The key is marked `@revoked`.
+    Revoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    None,
+    Revoked,
+    CertAuthority,
+}
+
+#[derive(Debug, Clone)]
+enum Hosts {
+    Patterns(Vec<String>),
+    Hashed { salt: Vec<u8>, hash: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    marker: Marker,
+    hosts: Hosts,
+    key: PublicKey,
+}
+
+/// A parsed `known_hosts` database.
+#[derive(Debug, Clone, Default)]
+pub struct KnownHosts {
+    entries: Vec<Entry>,
+    skipped_lines: usize,
+}
+
+impl KnownHosts {
+    /// Parse a `known_hosts` file. Lines that cannot be parsed are skipped
+    /// (see [`KnownHosts::skipped_lines`]), as OpenSSH does.
+    #[must_use]
+    pub fn parse(data: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(data);
+        let mut db = KnownHosts::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match parse_line(line) {
+                Some(entry) => db.entries.push(entry),
+                None => db.skipped_lines += 1,
+            }
+        }
+        db
+    }
+
+    /// Number of non-empty, non-comment lines that could not be parsed.
+    #[must_use]
+    pub fn skipped_lines(&self) -> usize {
+        self.skipped_lines
+    }
+
+    /// Check a key presented by `host` on `port`.
+    #[must_use]
+    pub fn check(&self, host: &str, port: u16, key: &PublicKey) -> HostKeyStatus {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.marker == Marker::Revoked && e.key.key_data() == key.key_data())
+        {
+            return HostKeyStatus::Revoked;
+        }
+        let recorded: Vec<PublicKey> = self.recorded(host, port).cloned().collect();
+        if recorded.is_empty() {
+            HostKeyStatus::Unknown
+        } else if recorded.iter().any(|k| k.key_data() == key.key_data()) {
+            HostKeyStatus::Known
+        } else {
+            HostKeyStatus::Changed { recorded }
+        }
+    }
+
+    /// Key algorithms recorded for this host, in file order, without duplicates.
+    /// The client puts these first in its host key preference so that a
+    /// server with several keys presents the one we already know.
+    #[must_use]
+    pub fn known_algorithms(&self, host: &str, port: u16) -> Vec<Algorithm> {
+        let mut algs = Vec::new();
+        for key in self.recorded(host, port) {
+            let alg = key.algorithm();
+            if !algs.contains(&alg) {
+                algs.push(alg);
+            }
+        }
+        algs
+    }
+
+    fn recorded<'a>(&'a self, host: &str, port: u16) -> impl Iterator<Item = &'a PublicKey> {
+        let name = host_name(host, port);
+        self.entries
+            .iter()
+            .filter(move |e| e.marker == Marker::None && hosts_match(&e.hosts, &name))
+            .map(|e| &e.key)
+    }
+}
+
+fn parse_line(line: &str) -> Option<Entry> {
+    let mut rest = line;
+    let mut marker = Marker::None;
+    if let Some(r) = rest.strip_prefix('@') {
+        let (m, r) = r.split_once(char::is_whitespace)?;
+        marker = match m {
+            "revoked" => Marker::Revoked,
+            "cert-authority" => Marker::CertAuthority,
+            _ => return None,
+        };
+        rest = r.trim_start();
+    }
+    let (hosts, key) = rest.split_once(char::is_whitespace)?;
+    let hosts = parse_hosts(hosts)?;
+    let key = PublicKey::from_openssh(key.trim()).ok()?;
+    Some(Entry { marker, hosts, key })
+}
+
+fn parse_hosts(field: &str) -> Option<Hosts> {
+    if let Some(h) = field.strip_prefix("|1|") {
+        let (salt, hash) = h.split_once('|')?;
+        let salt = BASE64.decode(salt.as_bytes()).ok()?;
+        let hash = BASE64.decode(hash.as_bytes()).ok()?;
+        return Some(Hosts::Hashed { salt, hash });
+    }
+    let patterns: Vec<String> = field
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    (!patterns.is_empty()).then_some(Hosts::Patterns(patterns))
+}
+
+fn hosts_match(hosts: &Hosts, name: &str) -> bool {
+    match hosts {
+        Hosts::Hashed { salt, hash } => {
+            let Ok(mut mac) = Hmac::<Sha1>::new_from_slice(salt) else {
+                return false;
+            };
+            mac.update(name.as_bytes());
+            mac.verify_slice(hash).is_ok()
+        }
+        Hosts::Patterns(patterns) => {
+            let mut matched = false;
+            for p in patterns {
+                if let Some(neg) = p.strip_prefix('!') {
+                    if glob(neg, name) {
+                        return false;
+                    }
+                } else if glob(p, name) {
+                    matched = true;
+                }
+            }
+            matched
+        }
+    }
+}
+
+/// OpenSSH-style wildcard match: `*` matches any run, `?` one character.
+fn glob(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Format a `known_hosts` line for `host`/`port` and `key`.
+///
+/// With `hashed`, the host name is stored as `|1|salt|hmac` (like
+/// `HashKnownHosts yes`), so the file does not reveal which hosts you use.
+pub fn format_entry(host: &str, port: u16, key: &PublicKey, hashed: bool) -> io::Result<String> {
+    let name = host_name(host, port);
+    let mut key = key.clone();
+    key.set_comment("");
+    let key = key
+        .to_openssh()
+        .map_err(|e| io::Error::other(format!("cannot encode key: {e}")))?;
+    let key = key.trim_end();
+    if !hashed {
+        return Ok(format!("{name} {key}"));
+    }
+    let mut salt = [0u8; 20];
+    getrandom::fill(&mut salt).map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
+    let mut mac =
+        Hmac::<Sha1>::new_from_slice(&salt).map_err(|e| io::Error::other(format!("hmac: {e}")))?;
+    mac.update(name.as_bytes());
+    let hash = mac.finalize().into_bytes();
+    Ok(format!(
+        "|1|{}|{} {key}",
+        BASE64.encode(&salt),
+        BASE64.encode(&hash)
+    ))
+}
+
+/// The `known_hosts` database behind a [`Storage`].
+#[derive(Clone)]
+pub struct KnownHostsStore {
+    storage: Arc<dyn Storage>,
+    hash_new_entries: bool,
+}
+
+impl std::fmt::Debug for KnownHostsStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KnownHostsStore")
+            .field("hash_new_entries", &self.hash_new_entries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KnownHostsStore {
+    /// Use `storage` for [`StorageKey::KnownHosts`]. New entries are hashed.
+    #[must_use]
+    pub fn new(storage: Arc<dyn Storage>) -> Self {
+        Self {
+            storage,
+            hash_new_entries: true,
+        }
+    }
+
+    /// Choose whether new entries are written with hashed host names.
+    #[must_use]
+    pub fn hash_new_entries(mut self, hashed: bool) -> Self {
+        self.hash_new_entries = hashed;
+        self
+    }
+
+    /// Load the current database.
+    pub fn load(&self) -> io::Result<KnownHosts> {
+        Ok(KnownHosts::parse(
+            &self
+                .storage
+                .read(&StorageKey::KnownHosts)?
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Append `key` for `host`/`port`. Existing lines are kept unchanged.
+    pub fn add(&self, host: &str, port: u16, key: &PublicKey) -> io::Result<()> {
+        let mut data = self
+            .storage
+            .read(&StorageKey::KnownHosts)?
+            .unwrap_or_default();
+        if !data.is_empty() && !data.ends_with(b"\n") {
+            data.push(b'\n');
+        }
+        data.extend_from_slice(format_entry(host, port, key, self.hash_new_entries)?.as_bytes());
+        data.push(b'\n');
+        self.storage.write(&StorageKey::KnownHosts, &data)
+    }
+}
+
+/// Details of an unknown host key, shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownHostKey {
+    /// Host as given by the caller.
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Key algorithm, for example `ssh-ed25519`.
+    pub algorithm: String,
+    /// SHA-256 fingerprint (`SHA256:…`).
+    pub fingerprint: String,
+}
+
+/// Decides about host keys that are not recorded yet.
+///
+/// Changed and revoked keys never reach the policy: the core blocks them.
+pub trait HostKeyPolicy: Send + Sync {
+    /// Show the fingerprint and ask the user. Return `true` to trust the key;
+    /// it is then recorded in `known_hosts`.
+    fn confirm_unknown<'a>(&'a self, key: &'a UnknownHostKey) -> BoxFuture<'a, bool>;
+}
+
+/// A [`HostKeyPolicy`] that rejects every unknown key (non-interactive use).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RejectUnknown;
+
+impl HostKeyPolicy for RejectUnknown {
+    fn confirm_unknown<'a>(&'a self, _key: &'a UnknownHostKey) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::MemoryStorage;
+
+    const KEY_A: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAuH1Ylu6K96R40HMv0swGT1kHvvAvKlsI3jcV6AbxLA";
+    const KEY_B: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILD9CB+QQtrtJGxuJaZJjWP21wnWGjzGRxrLaBL1cDMV";
+    const KEY_C: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINRI0Mq6RkGr0w6y4DxUpV6jV6f6iO6oibAS+lMDpUoC";
+    const KEY_E: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBKf1Jyt0Qf+CZHcw2tgahPTL+Rt1FLIiq3h5heUYRysNqPDXL6ViKvp5jseGbg/7UKh3Y48HcNYkYHVqcp+KAQU=";
+
+    fn key(s: &str) -> PublicKey {
+        PublicKey::from_openssh(s).unwrap()
+    }
+
+    #[test]
+    fn fingerprint_matches_ssh_keygen() {
+        // `ssh-keygen -lf` output for KEY_A.
+        assert_eq!(
+            fingerprint(&key(KEY_A)),
+            "SHA256:/FqNx4tww3M2Ha2Ug3s9Y0d1kk8/6Q4Qi9xYYmLwMHs"
+        );
+    }
+
+    #[test]
+    fn plain_entries() {
+        let db = KnownHosts::parse(
+            format!(
+                "# comment\n\nexample.com,192.0.2.1 {KEY_A} a comment\n[example.com]:2222 {KEY_B}\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(db.skipped_lines(), 0);
+        assert_eq!(
+            db.check("example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            db.check("EXAMPLE.com", 22, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(db.check("192.0.2.1", 22, &key(KEY_A)), HostKeyStatus::Known);
+        assert_eq!(
+            db.check("example.com", 2222, &key(KEY_B)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            db.check("example.org", 22, &key(KEY_A)),
+            HostKeyStatus::Unknown
+        );
+        assert_eq!(
+            db.check("example.com", 2200, &key(KEY_A)),
+            HostKeyStatus::Unknown
+        );
+        match db.check("example.com", 22, &key(KEY_C)) {
+            HostKeyStatus::Changed { recorded } => {
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].key_data(), key(KEY_A).key_data());
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hashed_entries_from_ssh_keygen() {
+        // Produced by `ssh-keygen -H` from "example.com KEY_A" and
+        // "[example.com]:2222 KEY_B".
+        let db = KnownHosts::parse(
+            format!(
+                "|1|sz9XORuL7U/So5jBoz0pmxgQHaw=|hz7szGvx/hvDGAX2WW47Zh2Xyuo= {KEY_A}\n\
+                 |1|HHqhZswTxDbBGDPQtTZwkWKrUF4=|cyX9w+RPrlTBbFVh4iqIRjfNUpI= {KEY_B}\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            db.check("example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            db.check("example.com", 2222, &key(KEY_B)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            db.check("example.net", 22, &key(KEY_A)),
+            HostKeyStatus::Unknown
+        );
+        assert!(matches!(
+            db.check("example.com", 22, &key(KEY_B)),
+            HostKeyStatus::Changed { .. }
+        ));
+    }
+
+    #[test]
+    fn wildcards_and_negation() {
+        let db = KnownHosts::parse(format!("*.example.com,!bad.example.com {KEY_A}\n").as_bytes());
+        assert_eq!(
+            db.check("a.example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            db.check("bad.example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Unknown
+        );
+        assert_eq!(
+            db.check("example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Unknown
+        );
+        assert!(glob("h?st*", "host-1"));
+        assert!(!glob("h?st", "hoost"));
+        assert!(glob("*", ""));
+    }
+
+    #[test]
+    fn different_key_type_counts_as_changed() {
+        let db = KnownHosts::parse(format!("example.com {KEY_E}\n").as_bytes());
+        assert!(matches!(
+            db.check("example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Changed { .. }
+        ));
+        assert_eq!(
+            db.known_algorithms("example.com", 22),
+            vec![key(KEY_E).algorithm()]
+        );
+    }
+
+    #[test]
+    fn revoked_wins_for_every_host() {
+        let db = KnownHosts::parse(
+            format!("@revoked * {KEY_A}\nexample.com {KEY_A}\nother.com {KEY_B}\n").as_bytes(),
+        );
+        assert_eq!(
+            db.check("example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Revoked
+        );
+        assert_eq!(
+            db.check("unrelated", 22, &key(KEY_A)),
+            HostKeyStatus::Revoked
+        );
+        assert_eq!(db.check("other.com", 22, &key(KEY_B)), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn cert_authority_lines_are_not_host_keys() {
+        let db = KnownHosts::parse(format!("@cert-authority *.example.com {KEY_A}\n").as_bytes());
+        assert_eq!(
+            db.check("a.example.com", 22, &key(KEY_A)),
+            HostKeyStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn comment_does_not_matter() {
+        let db = KnownHosts::parse(format!("example.com {KEY_A} old-comment\n").as_bytes());
+        let mut k = key(KEY_A);
+        k.set_comment("new-comment");
+        assert_eq!(db.check("example.com", 22, &k), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped() {
+        let db = KnownHosts::parse(
+            format!("garbage\nexample.com ssh-ed25519 !!!\n@bogus x {KEY_A}\nok.com {KEY_A}\n")
+                .as_bytes(),
+        );
+        assert_eq!(db.skipped_lines(), 3);
+        assert_eq!(db.check("ok.com", 22, &key(KEY_A)), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn store_adds_plain_and_hashed_entries() {
+        let storage = Arc::new(MemoryStorage::new());
+        storage
+            .write(
+                &StorageKey::KnownHosts,
+                format!("keep.me {KEY_C}").as_bytes(),
+            )
+            .unwrap();
+        let plain = KnownHostsStore::new(storage.clone()).hash_new_entries(false);
+        plain.add("Host.Example", 2222, &key(KEY_A)).unwrap();
+        let hashed = KnownHostsStore::new(storage.clone());
+        hashed.add("hashed.example", 22, &key(KEY_B)).unwrap();
+
+        let text =
+            String::from_utf8(storage.read(&StorageKey::KnownHosts).unwrap().unwrap()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], format!("keep.me {KEY_C}"));
+        assert_eq!(lines[1], format!("[host.example]:2222 {KEY_A}"));
+        assert!(lines[2].starts_with("|1|"));
+        assert!(!lines[2].contains("hashed.example"));
+
+        let db = plain.load().unwrap();
+        assert_eq!(
+            db.check("host.example", 2222, &key(KEY_A)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            db.check("hashed.example", 22, &key(KEY_B)),
+            HostKeyStatus::Known
+        );
+        assert_eq!(db.check("keep.me", 22, &key(KEY_C)), HostKeyStatus::Known);
+    }
+}

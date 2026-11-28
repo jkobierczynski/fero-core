@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! Integration tests against a real OpenSSH server (see `support`).
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fero_core::Error;
+use fero_core::hostkeys::{KnownHostsStore, RejectUnknown};
+use fero_core::ssh::{AlgorithmPolicy, AuthMethod, AuthResult, ChannelEvent, PtyRequest, Session};
+use fero_core::term::{Terminal, TerminalSettings};
+use fero_core::traits::{MemoryStorage, Storage, StorageKey};
+use support::{CountingPolicy, Sshd, SshdOptions, TcpConnector, block_on};
+
+fn known_hosts_text(s: &MemoryStorage) -> String {
+    String::from_utf8(s.read(&StorageKey::KnownHosts).unwrap().unwrap_or_default()).unwrap()
+}
+
+#[test]
+fn exec_with_key_collects_output_and_status() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let s = sshd.connect_authenticated().await;
+        let n = s.negotiated().expect("negotiated algorithms");
+        assert!(
+            [
+                "mlkem768x25519-sha256",
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org"
+            ]
+            .contains(&n.kex.as_str()),
+            "{n:?}"
+        );
+        assert_eq!(n.host_key, "ssh-ed25519");
+        assert!(
+            [
+                "chacha20-poly1305@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes128-gcm@openssh.com"
+            ]
+            .contains(&n.cipher.as_str()),
+            "{n:?}"
+        );
+        eprintln!("negotiated: {n:?}");
+        let shell = s
+            .exec("echo \"shell=$0 SHELL=$SHELL\"; uname -a")
+            .await
+            .unwrap();
+        eprintln!(
+            "remote shell: {:?} / {:?} / {:?}",
+            String::from_utf8_lossy(&shell.stdout),
+            String::from_utf8_lossy(&shell.stderr),
+            shell.exit_status
+        );
+        let out = s.exec("echo hello; echo oops >&2; exit 3").await.unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(stdout.trim_end(), "hello", "stderr: {stderr:?}, {out:?}");
+        assert_eq!(stderr.trim_end(), "oops");
+        assert_eq!(out.exit_status, Some(3));
+        s.disconnect().await.unwrap();
+    });
+}
+
+#[test]
+fn unknown_host_key_rejected_is_not_recorded() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let storage = Arc::new(MemoryStorage::new());
+        let err = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(storage.clone()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::HostKeyNotAccepted { .. }), "{err}");
+        assert_eq!(known_hosts_text(&storage), "");
+    });
+}
+
+#[test]
+fn accepted_unknown_host_key_is_recorded_and_then_known() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let storage = Arc::new(MemoryStorage::new());
+        let policy = Arc::new(CountingPolicy::new(true));
+        let s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(storage.clone()).hash_new_entries(false),
+            policy.clone(),
+        )
+        .await
+        .unwrap();
+        s.disconnect().await.unwrap();
+        assert_eq!(policy.asked(), 1);
+        let text = known_hosts_text(&storage);
+        let key_b64 = sshd.host_pub.split_whitespace().nth(1).unwrap();
+        assert!(
+            text.starts_with(&format!("[127.0.0.1]:{} ssh-ed25519 {key_b64}", sshd.port)),
+            "{text}"
+        );
+
+        // Second time: known, so even a rejecting policy connects.
+        let s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(storage.clone()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        s.disconnect().await.unwrap();
+    });
+}
+
+#[test]
+fn changed_host_key_is_blocked_without_asking() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let storage = Arc::new(MemoryStorage::new());
+        storage
+            .write(
+                &StorageKey::KnownHosts,
+                format!(
+                    "[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAuH1Ylu6K96R40HMv0swGT1kHvvAvKlsI3jcV6AbxLA\n",
+                    sshd.port
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let policy = Arc::new(CountingPolicy::new(true));
+        let err = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(storage.clone()),
+            policy.clone(),
+        )
+        .await
+        .unwrap_err();
+        match &err {
+            Error::HostKeyChanged {
+                host,
+                presented,
+                expected,
+            } => {
+                assert_eq!(host, &format!("[127.0.0.1]:{}", sshd.port));
+                assert!(presented.starts_with("SHA256:"));
+                assert_eq!(
+                    expected,
+                    &["SHA256:/FqNx4tww3M2Ha2Ug3s9Y0d1kk8/6Q4Qi9xYYmLwMHs"]
+                );
+            }
+            other => panic!("expected HostKeyChanged, got {other}"),
+        }
+        assert_eq!(
+            policy.asked(),
+            0,
+            "policy must not be asked for a changed key"
+        );
+    });
+}
+
+#[test]
+fn revoked_host_key_is_blocked() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let storage = sshd.trusted_storage();
+        let mut data = storage.read(&StorageKey::KnownHosts).unwrap().unwrap();
+        data.extend_from_slice(format!("@revoked * {}\n", sshd.host_pub).as_bytes());
+        storage.write(&StorageKey::KnownHosts, &data).unwrap();
+        let err = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(storage),
+            Arc::new(CountingPolicy::new(true)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::HostKeyRevoked { .. }), "{err}");
+    });
+}
+
+#[test]
+fn wrong_key_is_refused() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    let other = support::keygen(&sshd.sshd, &sshd.dir.0, "other", "ed25519");
+    block_on(async {
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        let key = fero_core::ssh::decode_private_key(&support::read(&other), None).unwrap();
+        match s.authenticate_key(Arc::new(key)).await.unwrap() {
+            AuthResult::Failure {
+                remaining_methods, ..
+            } => assert!(remaining_methods.contains(&AuthMethod::PublicKey)),
+            AuthResult::Success => panic!("unexpected success"),
+        }
+    });
+}
+
+/// Read channel output into `term` until `pred(screen)` holds.
+async fn read_until(
+    ch: &mut fero_core::ssh::Channel,
+    term: &mut Terminal,
+    pred: impl Fn(&[String]) -> bool,
+) {
+    let res = tokio::time::timeout(Duration::from_secs(20), async {
+        while !pred(&term.screen_lines()) {
+            match ch.next_event().await {
+                Some(ChannelEvent::Data(d)) => {
+                    term.advance(&d);
+                    let resp = term.take_responses();
+                    if !resp.is_empty() {
+                        ch.write(&resp).await.unwrap();
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(
+        res.is_ok() && pred(&term.screen_lines()),
+        "timed out; screen:\n{}",
+        term.screen_text()
+    );
+}
+
+#[test]
+fn pty_shell_reports_size_and_follows_window_change() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let s = sshd.connect_authenticated().await;
+        let mut ch = s.open_shell(&PtyRequest::new(80, 24)).await.unwrap();
+        let mut term = Terminal::new(80, 24, TerminalSettings::default());
+
+        ch.write(b"stty size; echo MARK1\n").await.unwrap();
+        read_until(&mut ch, &mut term, |l| l.iter().any(|x| x == "MARK1")).await;
+        assert!(
+            term.screen_lines().iter().any(|x| x == "24 80"),
+            "{}",
+            term.screen_text()
+        );
+
+        ch.resize(100, 30, 0, 0).await.unwrap();
+        term.resize(100, 30);
+        ch.write(b"stty size; echo MARK2\n").await.unwrap();
+        read_until(&mut ch, &mut term, |l| l.iter().any(|x| x == "MARK2")).await;
+        assert!(
+            term.screen_lines().iter().any(|x| x == "30 100"),
+            "{}",
+            term.screen_text()
+        );
+
+        ch.write(b"exit\n").await.unwrap();
+        let mut status = None;
+        while let Some(ev) = ch.next_event().await {
+            if let ChannelEvent::ExitStatus(c) = ev {
+                status = Some(c);
+            }
+        }
+        assert_eq!(status, Some(0));
+    });
+}
+
+#[test]
+fn exec_with_pty_renders_colours_into_the_grid() {
+    use fero_core::term::alacritty_terminal::index::{Column, Line};
+    use fero_core::term::alacritty_terminal::vte::ansi::{Color, NamedColor};
+
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let s = sshd.connect_authenticated().await;
+        // Run the commands from a script so the exec command is one word:
+        // Win32-OpenSSH (the Windows test server) passes a PTY exec command
+        // to `bash -c` unquoted, so only its first word would run.
+        let script = sshd.dir.0.join("colours.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '\\033[31mred\\033[0m \\033[38;2;10;20;30mtrue\\033[0m\\n'\nuname -a\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = support::cfg_path(&script);
+        let mut ch = s
+            .open_exec(&command, Some(&PtyRequest::new(120, 10)))
+            .await
+            .unwrap();
+        let mut term = Terminal::new(120, 10, TerminalSettings::default());
+        let mut raw = Vec::new();
+        let mut status = None;
+        while let Some(ev) = ch.next_event().await {
+            match ev {
+                ChannelEvent::Data(d) => {
+                    raw.extend_from_slice(&d);
+                    term.advance(&d);
+                }
+                ChannelEvent::ExitStatus(c) => status = Some(c),
+                _ => {}
+            }
+        }
+        let context = format!(
+            "screen:\n{}\nraw: {:?}",
+            term.screen_text(),
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(status, Some(0), "{context}");
+        // Windows' ConPTY repaints the screen with its own escape stream, so
+        // look for the line instead of assuming it is the first one.
+        let lines = term.screen_lines();
+        let row = lines
+            .iter()
+            .position(|l| l == "red true")
+            .unwrap_or_else(|| panic!("no 'red true' line; {context}"));
+        assert!(
+            lines.iter().skip(row + 1).any(|l| !l.is_empty()),
+            "uname output missing; {context}"
+        );
+        let cells = &term.term().grid()[Line(i32::try_from(row).unwrap())];
+        assert_eq!(
+            cells[Column(0)].fg,
+            Color::Named(NamedColor::Red),
+            "{context}"
+        );
+        assert!(
+            matches!(cells[Column(4)].fg, Color::Spec(c) if (c.r, c.g, c.b) == (10, 20, 30)),
+            "{context}"
+        );
+    });
+}
+
+#[test]
+fn rsa_host_key_needs_opt_in() {
+    let Some(sshd) = Sshd::start(SshdOptions {
+        host_key: "rsa",
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    block_on(async {
+        // Default policy: no RSA host key algorithm is offered, so
+        // negotiation fails before any key is checked.
+        let policy = Arc::new(CountingPolicy::new(true));
+        let r = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(Arc::new(MemoryStorage::new())),
+            policy.clone(),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "connected to an RSA-only server with RSA disabled"
+        );
+        assert_eq!(policy.asked(), 0);
+
+        // Opt in: rsa-sha2 is used and the key is recorded as ssh-rsa.
+        let storage = Arc::new(MemoryStorage::new());
+        let s = Session::connect(
+            &sshd.options_with(AlgorithmPolicy::default().with_rsa_sha2(true)),
+            &TcpConnector,
+            KnownHostsStore::new(storage.clone()).hash_new_entries(false),
+            Arc::new(CountingPolicy::new(true)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.negotiated().unwrap().host_key, "rsa-sha2-512");
+        s.disconnect().await.unwrap();
+        assert!(known_hosts_text(&storage).contains(" ssh-rsa "));
+    });
+}
+
+#[test]
+fn rsa_user_key_needs_opt_in() {
+    let Some(sshd) = Sshd::start(SshdOptions {
+        user_key: "rsa",
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    block_on(async {
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        let err = s.authenticate_key(sshd.user_key()).await.unwrap_err();
+        assert!(matches!(err, Error::AlgorithmNotAllowed(_)), "{err}");
+
+        let mut s = Session::connect(
+            &sshd.options_with(AlgorithmPolicy::default().with_rsa_sha2(true)),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        let r = s.authenticate_key(sshd.user_key()).await.unwrap();
+        assert!(r.is_success(), "{r:?}\n{}", sshd.log());
+        let out = s.exec("echo ok").await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), "ok");
+    });
+}
+
+/// Agent connector for a Unix socket, as the platform crate would provide.
+#[cfg(unix)]
+struct UnixAgent(std::path::PathBuf);
+
+#[cfg(unix)]
+impl fero_core::traits::AgentConnector for UnixAgent {
+    fn connect(
+        &self,
+    ) -> fero_core::traits::BoxFuture<'_, std::io::Result<fero_core::traits::BoxedStream>> {
+        Box::pin(async move {
+            let s = tokio::net::UnixStream::connect(&self.0).await?;
+            Ok(Box::new(s) as fero_core::traits::BoxedStream)
+        })
+    }
+}
+
+/// Agent connector for the Windows OpenSSH agent named pipe.
+#[cfg(windows)]
+struct PipeAgent;
+
+#[cfg(windows)]
+impl fero_core::traits::AgentConnector for PipeAgent {
+    fn connect(
+        &self,
+    ) -> fero_core::traits::BoxFuture<'_, std::io::Result<fero_core::traits::BoxedStream>> {
+        Box::pin(async move {
+            let s = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(r"\\.\pipe\openssh-ssh-agent")?;
+            Ok(Box::new(s) as fero_core::traits::BoxedStream)
+        })
+    }
+}
+
+#[test]
+fn agent_authentication() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    // An unrelated key first, to check that the agent tries each identity.
+    let decoy = support::keygen(&sshd.sshd, &sshd.dir.0, "decoy", "ed25519");
+
+    #[cfg(unix)]
+    let (agent, _guard) = {
+        let sock = sshd.dir.0.join("agent.sock");
+        let child = std::process::Command::new(support::tool(&sshd.sshd, "ssh-agent"))
+            .arg("-D")
+            .arg("-a")
+            .arg(&sock)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ssh-agent");
+        let guard = support::KillOnDrop(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !sock.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ssh-agent did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (UnixAgent(sock.clone()), (guard, sock))
+    };
+    #[cfg(windows)]
+    let (agent, _guard) = {
+        if std::env::var("FERO_TEST_WINDOWS_AGENT").as_deref() != Ok("1") {
+            eprintln!("skipping: set FERO_TEST_WINDOWS_AGENT=1 with ssh-agent running");
+            return;
+        }
+        (PipeAgent, ())
+    };
+
+    for key in [&decoy, &sshd.user_key_path] {
+        let mut cmd = std::process::Command::new(support::agent_add_tool(&sshd.sshd));
+        #[cfg(unix)]
+        cmd.env("SSH_AUTH_SOCK", &_guard.1);
+        let out = cmd.arg(key).output().expect("run ssh-add");
+        assert!(out.status.success(), "ssh-add failed: {out:?}");
+    }
+
+    block_on(async {
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        let r = s.authenticate_agent(&agent).await.unwrap();
+        assert!(r.is_success(), "{r:?}\n{}", sshd.log());
+        let out = s.exec("echo via-agent").await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), "via-agent");
+    });
+
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new(support::agent_add_tool(&sshd.sshd))
+            .arg("-D")
+            .output();
+    }
+}

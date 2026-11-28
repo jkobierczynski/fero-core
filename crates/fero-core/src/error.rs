@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! Error type for `fero-core`.
+
+use std::io;
+
+/// Errors returned by `fero-core`.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// I/O error from the transport, the agent or storage.
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    /// SSH protocol error.
+    #[error("SSH error: {0}")]
+    Ssh(#[from] russh::Error),
+
+    /// Key could not be parsed or used.
+    #[error("key error: {0}")]
+    Key(#[from] russh::keys::Error),
+
+    /// The SSH agent failed.
+    #[error("SSH agent error: {0}")]
+    Agent(String),
+
+    /// The server presented a host key that differs from the recorded one.
+    /// The connection was blocked.
+    #[error(
+        "HOST KEY FOR {host} HAS CHANGED. Presented {presented}, expected one of: {}. \
+         This could be a man-in-the-middle attack. The connection was blocked.",
+        expected.join(", ")
+    )]
+    HostKeyChanged {
+        /// `host` or `[host]:port`.
+        host: String,
+        /// SHA-256 fingerprint of the presented key.
+        presented: String,
+        /// SHA-256 fingerprints of the recorded keys.
+        expected: Vec<String>,
+    },
+
+    /// The server presented a key that is marked `@revoked`.
+    #[error("host key {fingerprint} for {host} is revoked")]
+    HostKeyRevoked {
+        /// `host` or `[host]:port`.
+        host: String,
+        /// SHA-256 fingerprint of the presented key.
+        fingerprint: String,
+    },
+
+    /// The host key was unknown and the user did not accept it.
+    #[error("unknown host key for {host} ({fingerprint}) was not accepted")]
+    HostKeyNotAccepted {
+        /// `host` or `[host]:port`.
+        host: String,
+        /// SHA-256 fingerprint of the presented key.
+        fingerprint: String,
+    },
+
+    /// The server presented a host certificate, which is not supported yet.
+    #[error("host certificates are not supported")]
+    HostCertificateUnsupported,
+
+    /// An algorithm that the current policy forbids was offered or required.
+    #[error("algorithm not allowed by policy: {0}")]
+    AlgorithmNotAllowed(String),
+
+    /// The user cancelled an authentication prompt.
+    #[error("authentication cancelled")]
+    AuthCancelled,
+
+    /// The number of keyboard-interactive answers did not match the prompts.
+    #[error("expected {expected} keyboard-interactive answers, got {got}")]
+    WrongAnswerCount {
+        /// Number of prompts.
+        expected: usize,
+        /// Number of answers given.
+        got: usize,
+    },
+}
+
+/// Convenience result type.
+pub type Result<T, E = Error> = std::result::Result<T, E>;

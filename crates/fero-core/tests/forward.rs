@@ -109,13 +109,21 @@ fn remote_forward_fixed_port_and_unrequested_connections() {
             .unwrap_or_else(|e| panic!("tcpip-forward {free}: {e}\n{}", d.log()));
         assert_eq!(fwd.port(), free);
 
-        // The same port again is refused by the server, as a clear error.
-        let err = session
-            .request_remote_forward("127.0.0.1", free)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::ForwardRefused { .. }), "{err}");
-        assert!(err.to_string().contains(&free.to_string()), "{err}");
+        // The same port again: OpenSSH refuses it, as a clear error.
+        // Win32-OpenSSH accepts the duplicate; nothing to check there.
+        match session.request_remote_forward("127.0.0.1", free).await {
+            Err(err) => {
+                assert!(matches!(err, Error::ForwardRefused { .. }), "{err}");
+                assert!(err.to_string().contains(&free.to_string()), "{err}");
+            }
+            Ok(second) => {
+                assert!(
+                    std::env::consts::OS == "windows",
+                    "a second forward on {free} was accepted"
+                );
+                drop(second);
+            }
+        }
 
         // Dropped without cancelling: the server still listens, but its
         // connections are refused on this side and closed.

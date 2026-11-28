@@ -134,10 +134,10 @@ fn control_mode_attach_type_split_detach_reattach() {
     let Some(sshd) = Sshd::start(SshdOptions::default()) else {
         return;
     };
-    let socket = format!("fero-test-{}", std::process::id());
+    let socket_name = format!("fero-test-{}", std::process::id());
     // A clean server: no user config, a plain shell prompt.
     let new = format!(
-        "{tmux} -L {socket} -f /dev/null -CC new-session -s fero -x 80 -y 24 'env PS1=\"$ \" sh'"
+        "{tmux} -L {socket_name} -f /dev/null -CC new-session -s fero -x 80 -y 24 'env PS1=\"$ \" sh'"
     );
     block_on(async {
         let session = sshd.connect_authenticated().await;
@@ -160,6 +160,17 @@ fn control_mode_attach_type_split_detach_reattach() {
             }),
             "{ev:?}"
         );
+        let socket = ev
+            .iter()
+            .find_map(|e| match e {
+                Event::Server { version, socket } => {
+                    assert!(!version.is_empty());
+                    Some(socket.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no server info: {ev:?}"));
+        assert!(socket.ends_with(&socket_name), "{socket}");
 
         // Typing goes through send-keys; the output comes back as %output.
         c.ctrl.send_keys(pane, b"echo fero-$((6*7))\r");
@@ -178,7 +189,11 @@ fn control_mode_attach_type_split_detach_reattach() {
             .await;
         all.extend(ev);
         let text = screen(&mut term, &all, pane);
-        assert!(text.lines().any(|l| l.trim_end().ends_with("fero-42") && !l.contains("echo")), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.trim_end().ends_with("fero-42") && !l.contains("echo")),
+            "{text}"
+        );
 
         // Split: a second pane, side by side.
         c.ctrl.split(pane, Split::Right);
@@ -211,9 +226,10 @@ fn control_mode_attach_type_split_detach_reattach() {
         c.flush().await;
         c.until("exit", |e| matches!(e, Event::Exit { .. })).await;
 
-        // Reattach (as after a reconnect): both windows come back, and the
-        // first pane's screen is restored from a snapshot.
-        let attach = format!("{tmux} -L {socket} -CC attach -t fero");
+        // Reattach (as after a reconnect) to the same server by its socket
+        // path: both windows come back, and the first pane's screen is
+        // restored from a snapshot.
+        let attach = format!("{tmux} -S {socket} -CC attach -t fero");
         let mut c2 = Client::open(&session, &attach).await;
         let mut snaps = 0;
         let ev = c2
@@ -226,12 +242,13 @@ fn control_mode_attach_type_split_detach_reattach() {
         let mut term = Terminal::new(left.cols, left.rows, TerminalSettings::default());
         let text = screen(&mut term, &ev, pane);
         assert!(
-            text.lines().any(|l| l.trim_end().ends_with("fero-42") && !l.contains("echo")),
+            text.lines()
+                .any(|l| l.trim_end().ends_with("fero-42") && !l.contains("echo")),
             "restored screen:\n{text}"
         );
 
         let _ = session
-            .exec(&format!("{tmux} -L {socket} kill-server"))
+            .exec(&format!("{tmux} -S {socket} kill-server"))
             .await;
         let _ = c2
             .until("exit after kill-server", |e| {

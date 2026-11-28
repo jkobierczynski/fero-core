@@ -637,6 +637,14 @@ pub enum Event {
         /// The session name.
         session: String,
     },
+    /// The tmux server, right after attaching.
+    Server {
+        /// tmux's version (`3.4`, `next-3.5`, …), sanitised.
+        version: String,
+        /// The server's socket path, to reattach to the same server
+        /// (`tmux -S <path> -CC attach -t <session>`), sanitised.
+        socket: String,
+    },
     /// A window appeared. Its layout follows as [`Event::Layout`].
     WindowAdded(Window),
     /// A window was renamed.
@@ -705,6 +713,8 @@ enum Expect {
     Plain(String),
     /// `list-windows` with [`WINDOW_FORMAT`].
     Windows,
+    /// `display` with [`SERVER_FORMAT`].
+    Server,
     /// `display -t @w` with [`WINDOW_FORMAT`], for a window added later.
     Window,
     /// Snapshot part 1: the current screen with history.
@@ -714,6 +724,8 @@ enum Expect {
     /// Snapshot part 3: cursor and modes ([`PANE_FORMAT`]).
     PaneState(PaneId),
 }
+
+const SERVER_FORMAT: &str = "#{version} #{socket_path}";
 
 const WINDOW_FORMAT: &str =
     "#{window_id} #{window_index} #{window_active} #{window_layout} #{window_name}";
@@ -765,11 +777,14 @@ impl fmt::Debug for Controller {
 
 impl Controller {
     /// A controller for a client of `cols` × `rows` cells, fetching up to
-    /// `history` lines of scrollback per pane when attaching. Send
-    /// [`Controller::take_output`] to tmux after creating it.
+    /// `history` lines of scrollback per pane when attaching.
+    ///
+    /// Nothing is sent before tmux reports the attached session: if tmux
+    /// fails to attach and exits, commands written meanwhile would reach
+    /// the shell instead.
     #[must_use]
     pub fn new(cols: u16, rows: u16, history: u32) -> Self {
-        let mut c = Self {
+        Self {
             outbox: Vec::new(),
             expect: VecDeque::new(),
             windows: BTreeMap::new(),
@@ -779,9 +794,7 @@ impl Controller {
             early: HashMap::new(),
             history,
             size: (cols.max(2), rows.max(2)),
-        };
-        c.resize(cols, rows);
-        c
+        }
     }
 
     /// Bytes to send to tmux (commands, one per line). Empties the outbox.
@@ -826,10 +839,13 @@ impl Controller {
         }
     }
 
-    /// Set the client size: the area the windows are drawn in.
+    /// Set the client size: the area the windows are drawn in. Sent once
+    /// attached.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.size = (cols.max(2), rows.max(2));
-        self.plain(format!("refresh-client -C {}x{}", self.size.0, self.size.1));
+        if self.attached {
+            self.plain(format!("refresh-client -C {}x{}", self.size.0, self.size.1));
+        }
     }
 
     /// Open a new window (it becomes active).
@@ -917,7 +933,14 @@ impl Controller {
                 self.live.clear();
                 self.early.clear();
                 self.snapshots.clear();
-                self.attached = true;
+                if !self.attached {
+                    self.attached = true;
+                    self.plain(format!("refresh-client -C {}x{}", self.size.0, self.size.1));
+                    self.command(
+                        &format!("display -p {}", quote(SERVER_FORMAT)),
+                        Expect::Server,
+                    );
+                }
                 out.push(Event::Attached { session: name });
                 self.command(
                     &format!("list-windows -F {}", quote(WINDOW_FORMAT)),
@@ -1097,6 +1120,16 @@ impl Controller {
                     out.push(Event::CommandFailed {
                         command,
                         message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    });
+                }
+            }
+            Expect::Server => {
+                if let Some(line) = r.lines.first() {
+                    let s = String::from_utf8_lossy(line);
+                    let (version, socket) = s.split_once(' ').unwrap_or((&s, ""));
+                    out.push(Event::Server {
+                        version: sanitize::single_line(version),
+                        socket: sanitize::single_line(socket),
                     });
                 }
             }
@@ -1397,8 +1430,9 @@ mod tests {
     #[test]
     fn controller_attaches_snapshots_and_tracks_windows() {
         let mut c = Controller::new(80, 24, 100);
-        assert_eq!(c.take_output(), b"refresh-client -C 80x24\n");
-        assert!(c.handle(reply(&[])).is_empty());
+        // Nothing is sent before tmux has attached.
+        c.resize(100, 30);
+        assert!(c.take_output().is_empty());
         // Output before the panes are known is held back.
         assert!(c.handle(note(r"%output %0 early")).is_empty());
         let ev = c.handle(note("%session-changed $0 main"));
@@ -1408,10 +1442,18 @@ mod tests {
                 session: "main".into()
             }]
         );
-        assert!(
-            String::from_utf8(c.take_output())
-                .unwrap()
-                .starts_with("list-windows -F '")
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        let lines: Vec<&str> = cmds.lines().collect();
+        assert_eq!(lines[0], "refresh-client -C 100x30");
+        assert!(lines[1].starts_with("display -p '#{version}"), "{cmds}");
+        assert!(lines[2].starts_with("list-windows -F '"), "{cmds}");
+        assert!(c.handle(reply(&[])).is_empty());
+        assert_eq!(
+            c.handle(reply(&["3.4 /tmp/tmux-1000/default"])),
+            vec![Event::Server {
+                version: "3.4".into(),
+                socket: "/tmp/tmux-1000/default".into()
+            }]
         );
         let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 bash"]));
         assert!(matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && w.index == 0));
@@ -1491,8 +1533,7 @@ mod tests {
     #[test]
     fn controller_commands_and_errors() {
         let mut c = Controller::new(80, 24, 0);
-        let _ = c.take_output();
-        let _ = c.handle(reply(&[]));
+        assert!(c.take_output().is_empty());
         c.send_keys(PaneId(1), b"ls\r");
         c.rename_window(WindowId(2), "x'; kill-server");
         c.split(PaneId(1), Split::Down);

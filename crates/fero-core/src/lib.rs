@@ -8,6 +8,7 @@
 //! - [`hostkeys`]: `known_hosts` parsing and strict verification
 //! - [`sftp`]: file browsing and transfers with progress and resume
 //! - [`term`]: VT parsing and screen grid (`alacritty_terminal`)
+//! - [`tmux`]: tmux control mode (`tmux -CC`) protocol and session tracking
 //! - [`traits`]: storage, secrets, network connector and agent abstractions
 //! - [`sanitize`]: cleaning untrusted strings from the server
 //!
@@ -23,6 +24,7 @@ pub mod sanitize;
 pub mod sftp;
 pub mod ssh;
 pub mod term;
+pub mod tmux;
 pub mod traits;
 
 pub use error::{Error, Result, SftpErrorKind};

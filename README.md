@@ -2,7 +2,7 @@
 
 *Secure connections. Forged in Rust.*
 
-Shared core library used by [FeroShell](https://github.com/jkobierczynski/feroshell)
+Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroShell)
 (cross-platform) and [FeroSSH](https://github.com/jkobierczynski/FeroSSH)
 (Windows, Win32, AppContainer).
 

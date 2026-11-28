@@ -42,6 +42,25 @@ pub enum AuthPreference {
     KeyboardInteractive,
 }
 
+/// The most jump hosts a connection may go through.
+pub const MAX_JUMPS: usize = 8;
+
+/// A jump host (SSH ProxyJump) a profile connects through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum JumpHost {
+    /// A saved profile, by id. Its user, port, authentication and
+    /// algorithm settings are used, and its own jump hosts are passed
+    /// through first.
+    Profile(String),
+    /// `user@host:port` as typed (see [`Profile::parse_destination`]).
+    /// Without a user, the user of the profile being connected is used.
+    /// Authenticates with the agent; the application may fall back to
+    /// prompts.
+    Destination(String),
+}
+
 /// One saved connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -75,6 +94,11 @@ pub struct Profile {
     /// reattaches. Empty: start a normal shell.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tmux_session: String,
+    /// Jump hosts to connect through, in order: the first is reached
+    /// directly, each next one through the previous, and this profile's
+    /// host through the last. See [`ProfileList::jump_chain`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jump: Vec<JumpHost>,
 }
 
 fn default_port() -> u16 {
@@ -116,6 +140,23 @@ pub enum ProfileError {
     /// `-` and `_`.
     #[error("a tmux session name may only use letters, digits, - and _")]
     InvalidTmuxSession,
+    /// A jump host is not usable.
+    #[error("jump host {hop}: {problem}")]
+    InvalidJump {
+        /// The jump host as written (a profile name or a destination).
+        hop: String,
+        /// What is wrong with it.
+        problem: Box<ProfileError>,
+    },
+    /// A jump host names a saved profile that does not exist (any more).
+    #[error("a jump host is a saved session that no longer exists (id {0})")]
+    JumpNotFound(String),
+    /// The jump hosts lead back to a host already on the route.
+    #[error("the jump hosts form a loop through {0}")]
+    JumpLoop(String),
+    /// More than [`MAX_JUMPS`] jump hosts.
+    #[error("too many jump hosts (at most {MAX_JUMPS})")]
+    TooManyJumps,
 }
 
 impl Profile {
@@ -134,6 +175,7 @@ impl Profile {
             allow_rsa_sha2: false,
             keepalive_secs: default_keepalive(),
             tmux_session: String::new(),
+            jump: Vec::new(),
         }
     }
 
@@ -180,6 +222,19 @@ impl Profile {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ProfileError::InvalidTmuxSession);
+        }
+        if self.jump.len() > MAX_JUMPS {
+            return Err(ProfileError::TooManyJumps);
+        }
+        for hop in &self.jump {
+            if let JumpHost::Destination(d) = hop {
+                Self::parse_destination(d, &self.user)
+                    .validate()
+                    .map_err(|e| ProfileError::InvalidJump {
+                        hop: d.clone(),
+                        problem: Box::new(e),
+                    })?;
+            }
         }
         Ok(())
     }
@@ -290,6 +345,78 @@ impl ProfileList {
     pub fn remove(&mut self, id: &str) -> Option<Profile> {
         let i = self.profiles.iter().position(|p| p.id == id)?;
         Some(self.profiles.remove(i))
+    }
+
+    /// The jump hosts to pass through to reach `target`, in connection
+    /// order, as profiles: the first is connected to directly, every next
+    /// one through the one before, and `target` through the last. Empty
+    /// for a direct connection.
+    ///
+    /// A [`JumpHost::Profile`] hop brings its own jump hosts along, before
+    /// itself. [`JumpHost::Destination`] hops get default settings and the
+    /// target's user if they name none.
+    ///
+    /// # Errors
+    /// [`ProfileError::JumpNotFound`] for a missing saved session,
+    /// [`ProfileError::JumpLoop`] if a host:port appears twice on the
+    /// route (the target included), [`ProfileError::TooManyJumps`] beyond
+    /// [`MAX_JUMPS`] and [`ProfileError::InvalidJump`] for a hop that does
+    /// not validate.
+    pub fn jump_chain(&self, target: &Profile) -> Result<Vec<Profile>, ProfileError> {
+        let mut out = Vec::new();
+        let mut path = vec![target.id.clone()];
+        self.expand_jumps(target, &mut out, &mut path)?;
+        let mut seen = std::collections::HashSet::new();
+        for p in out.iter().chain(std::iter::once(target)) {
+            let host = p.host.trim().to_ascii_lowercase();
+            if !seen.insert((host.clone(), p.port)) {
+                return Err(ProfileError::JumpLoop(crate::hostkeys::host_name(
+                    &host, p.port,
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    fn expand_jumps(
+        &self,
+        profile: &Profile,
+        out: &mut Vec<Profile>,
+        path: &mut Vec<String>,
+    ) -> Result<(), ProfileError> {
+        for hop in &profile.jump {
+            let (label, hp) = match hop {
+                JumpHost::Profile(id) => {
+                    let hp = self
+                        .get(id)
+                        .ok_or_else(|| ProfileError::JumpNotFound(id.clone()))?;
+                    if path.contains(id) {
+                        return Err(ProfileError::JumpLoop(hp.name.clone()));
+                    }
+                    path.push(id.clone());
+                    self.expand_jumps(hp, out, path)?;
+                    path.pop();
+                    (hp.name.clone(), hp.clone())
+                }
+                JumpHost::Destination(d) => {
+                    let mut hp = Profile::parse_destination(d, &profile.user);
+                    hp.id = String::new();
+                    (d.clone(), hp)
+                }
+            };
+            let mut check = hp.clone();
+            // Its own jump hosts were validated by expanding them.
+            check.jump.clear();
+            check.validate().map_err(|e| ProfileError::InvalidJump {
+                hop: label,
+                problem: Box::new(e),
+            })?;
+            if out.len() >= MAX_JUMPS {
+                return Err(ProfileError::TooManyJumps);
+            }
+            out.push(hp);
+        }
+        Ok(())
     }
 
     /// Group names in first-seen order (the empty group first if used).
@@ -420,6 +547,84 @@ mod tests {
         // The last @ separates the user (user names may contain @).
         let p = Profile::parse_destination("a@corp@h", "me");
         assert_eq!((p.user.as_str(), p.host.as_str()), ("a@corp", "h"));
+    }
+
+    #[test]
+    fn jump_chains() {
+        let mut list = ProfileList::new();
+        let mut outer = Profile::new("outer", "bastion.example", "ops");
+        outer.port = 2222;
+        let mut inner = Profile::new("inner", "10.0.0.5", "admin");
+        inner.jump = vec![JumpHost::Profile(outer.id.clone())];
+        let mut target = Profile::new("db", "db.internal", "me");
+        target.jump = vec![
+            JumpHost::Profile(inner.id.clone()),
+            JumpHost::Destination("gw.internal:2200".into()),
+        ];
+        list.upsert(outer.clone());
+        list.upsert(inner.clone());
+        list.upsert(target.clone());
+
+        let chain = list.jump_chain(&target).unwrap();
+        let names: Vec<String> = chain.iter().map(Profile::destination).collect();
+        assert_eq!(
+            names,
+            [
+                "ops@bastion.example:2222",
+                "admin@10.0.0.5",
+                "me@gw.internal:2200"
+            ]
+        );
+        assert!(list.jump_chain(&outer).unwrap().is_empty());
+
+        // TOML round trip keeps the hops.
+        let text = toml::to_string(&list).unwrap();
+        let back: ProfileList = toml::from_str(&text).unwrap();
+        assert_eq!(back, list);
+
+        // A profile that jumps through itself, directly or via another.
+        let mut a = outer.clone();
+        a.jump = vec![JumpHost::Profile(target.id.clone())];
+        list.upsert(a);
+        assert!(matches!(
+            list.jump_chain(&target),
+            Err(ProfileError::JumpLoop(_))
+        ));
+        list.upsert(outer.clone());
+
+        // The same host twice on the route.
+        let mut t = target.clone();
+        t.jump
+            .push(JumpHost::Destination("ops@BASTION.example:2222".into()));
+        assert!(
+            matches!(list.jump_chain(&t), Err(ProfileError::JumpLoop(h)) if h == "[bastion.example]:2222")
+        );
+        let mut t = target.clone();
+        t.jump = vec![JumpHost::Destination("db.internal".into())];
+        assert!(matches!(
+            list.jump_chain(&t),
+            Err(ProfileError::JumpLoop(_))
+        ));
+
+        // Missing, invalid, too many.
+        let mut t = target.clone();
+        t.jump = vec![JumpHost::Profile("gone".into())];
+        assert_eq!(
+            list.jump_chain(&t),
+            Err(ProfileError::JumpNotFound("gone".into()))
+        );
+        t.jump = vec![JumpHost::Destination("-oProxyCommand=x".into())];
+        assert!(matches!(
+            t.validate(),
+            Err(ProfileError::InvalidJump { problem, .. }) if *problem == ProfileError::InvalidHost
+        ));
+        t.jump = (0..=MAX_JUMPS)
+            .map(|i| JumpHost::Destination(format!("h{i}")))
+            .collect();
+        assert_eq!(t.validate(), Err(ProfileError::TooManyJumps));
+        assert_eq!(list.jump_chain(&t), Err(ProfileError::TooManyJumps));
+        t.jump.pop();
+        assert_eq!(list.jump_chain(&t).unwrap().len(), MAX_JUMPS);
     }
 
     #[test]

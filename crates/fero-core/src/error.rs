@@ -67,6 +67,18 @@ pub enum Error {
     #[error("algorithm not allowed by policy: {0}")]
     AlgorithmNotAllowed(String),
 
+    /// A server refused to open a tunnel (`direct-tcpip` channel) to
+    /// `destination`, for example to reach the next jump host.
+    #[error("{server} could not open a connection to {destination}: {reason}")]
+    TunnelRefused {
+        /// The server asked to open the tunnel (`host` or `[host]:port`).
+        server: String,
+        /// Where the tunnel should go (`host` or `[host]:port`).
+        destination: String,
+        /// Why, from the server's reason code.
+        reason: String,
+    },
+
     /// The user cancelled an authentication prompt.
     #[error("authentication cancelled")]
     AuthCancelled,

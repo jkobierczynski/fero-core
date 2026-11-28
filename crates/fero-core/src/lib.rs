@@ -3,13 +3,18 @@
 
 //! `fero-core`: the shared SSH core library for FeroShell and FeroSSH.
 //!
-//! Planned modules (phase 1 onwards): `ssh`, `sftp`, `term`, `tmux`,
-//! `hostkeys`, `config` and `traits`.
+//! - [`ssh`]: connections, host key verification, authentication, channels
+//! - [`hostkeys`]: `known_hosts` parsing and strict verification
+//! - [`term`]: VT parsing and screen grid (`alacritty_terminal`)
+//! - [`traits`]: storage, network connector and agent abstractions
+//! - [`sanitize`]: cleaning untrusted strings from the server
 //!
 //! This crate must stay usable inside a Windows AppContainer: no UI
 //! dependencies, no hard-coded filesystem paths, no process spawning, and
-//! networking, storage, secrets and agent access only through caller-provided
+//! networking, storage and agent access only through caller-provided
 //! traits. See the README for the full list of requirements.
+
+
 
 /// Version of `fero-core`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

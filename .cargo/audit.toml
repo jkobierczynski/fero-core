@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# cargo-audit configuration. Every ignored advisory needs a reason and a
+# review date.
+
+[advisories]
+ignore = [
+    # chrono is unmaintained (informational, not a vulnerability). It is only a
+    # `cfg(target_arch = "wasm32")` dependency of russh-util, so it is in
+    # Cargo.lock but never compiled for Windows, macOS or Linux; cargo-deny,
+    # which checks the real target graph, does not see it. Review 2027-03-01
+    # or when russh-util drops it.
+    "RUSTSEC-2026-0543",
+]

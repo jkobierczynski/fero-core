@@ -44,6 +44,17 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Workspace-internal path dependencies (publish = false) are not wildcards.
 allow-wildcard-paths = true
+# Crypto comes from ring (approved by Jurgen: russh with default-features =
+# false, features = ["ring", "rsa"], same as FeroSSH) plus pure-Rust crates.
+# AWS-LC and OpenSSL are C crypto libraries and must never enter the tree,
+# for example through russh's default features or rustls.
+deny = [
+    { name = "aws-lc-rs" },
+    { name = "aws-lc-sys" },
+    { name = "aws-lc-fips-sys" },
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
 
 [sources]
 unknown-registry = "deny"

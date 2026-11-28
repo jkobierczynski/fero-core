@@ -103,6 +103,19 @@ pub struct Profile {
     /// Port forwards started on connect. See [`Forward`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
+    /// Log in again by itself when the connection drops (not when the
+    /// shell exits or the server ends the session). On by default.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub auto_reconnect: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn default_port() -> u16 {
@@ -195,6 +208,7 @@ impl Profile {
             tmux_session: String::new(),
             jump: Vec::new(),
             forwards: Vec::new(),
+            auto_reconnect: true,
         }
     }
 
@@ -500,7 +514,13 @@ mod tests {
         assert_eq!((m.port, m.keepalive_secs), (22, 30));
         assert_eq!(m.auth, AuthPreference::Agent);
         assert!(!m.allow_rsa_sha2);
+        assert!(m.auto_reconnect);
         assert_eq!(minimal.version, 1);
+        let mut off = m.clone();
+        off.auto_reconnect = false;
+        let text = toml::to_string(&off).unwrap();
+        assert!(text.contains("auto_reconnect = false"), "{text}");
+        assert!(!toml::to_string(m).unwrap().contains("auto_reconnect"));
     }
 
     #[test]

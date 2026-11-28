@@ -649,6 +649,16 @@ impl Session {
         Ok(Channel::new(channel))
     }
 
+    /// Open an SFTP session on a new channel of this connection.
+    ///
+    /// # Errors
+    /// If the server refuses the `sftp` subsystem, or SFTP fails to start.
+    pub async fn open_sftp(&self) -> Result<crate::sftp::Sftp> {
+        let channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        crate::sftp::Sftp::start(channel.into_stream()).await
+    }
+
     /// Open a session channel and run `command`, optionally with a PTY.
     pub async fn open_exec(&self, command: &str, pty: Option<&PtyRequest>) -> Result<Channel> {
         let channel = self.handle.channel_open_session().await?;

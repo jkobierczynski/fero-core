@@ -8,6 +8,7 @@
 //! - [`hostkeys`]: `known_hosts` parsing and strict verification
 //! - [`sftp`]: file browsing and transfers with progress and resume
 //! - [`forward`]: port forward model, SOCKS handshake, stream copying
+//! - [`ssh_config`]: OpenSSH `ssh_config` hosts as profiles (ported from FeroSSH)
 //! - [`term`]: VT parsing and screen grid (`alacritty_terminal`)
 //! - [`tmux`]: tmux control mode (`tmux -CC`) protocol and session tracking
 //! - [`traits`]: storage, secrets, network connector and agent abstractions
@@ -25,6 +26,7 @@ pub mod hostkeys;
 pub mod sanitize;
 pub mod sftp;
 pub mod ssh;
+pub mod ssh_config;
 pub mod term;
 pub mod tmux;
 pub mod traits;

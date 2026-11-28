@@ -23,7 +23,7 @@ use crate::hostkeys::{
     HostKeyPolicy, HostKeyStatus, KnownHostsStore, UnknownHostKey, fingerprint, host_name,
 };
 use crate::sanitize;
-use crate::traits::{AgentConnector, BoxFuture, Connector};
+use crate::traits::{AgentConnector, BoxFuture, BoxedStream, Connector};
 
 pub use russh::keys::ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
 
@@ -418,6 +418,11 @@ pub struct Session {
     user: String,
     algorithms: AlgorithmPolicy,
     shared: Arc<Mutex<Shared>>,
+    /// `host` or `[host]:port`, for messages.
+    name: String,
+    /// The jump host this connection runs through; kept open as long as
+    /// this session exists.
+    via: Option<Arc<Session>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -439,6 +444,40 @@ impl Session {
         known_hosts: KnownHostsStore,
         policy: Arc<dyn HostKeyPolicy>,
     ) -> Result<Self> {
+        let stream = connector.connect(&options.host, options.port).await?;
+        Self::handshake(options, stream, known_hosts, policy, None).await
+    }
+
+    /// Connect to `options.host` through the jump host `via` (SSH
+    /// ProxyJump): `via` opens a tunnel to the host and port, and this
+    /// connection runs inside it, end-to-end encrypted, so the jump host
+    /// cannot read or change it.
+    ///
+    /// The host key is checked exactly as in [`Session::connect`], under
+    /// the name and port in `options` (as OpenSSH does). `via` stays open
+    /// while this session exists; chain more hops by passing this session
+    /// as the next `via`.
+    ///
+    /// # Errors
+    /// [`Error::TunnelRefused`] if the jump host cannot reach the target,
+    /// or any error of [`Session::connect`].
+    pub async fn connect_via(
+        options: &ConnectOptions,
+        via: Arc<Session>,
+        known_hosts: KnownHostsStore,
+        policy: Arc<dyn HostKeyPolicy>,
+    ) -> Result<Self> {
+        let stream = via.open_tunnel(&options.host, options.port).await?;
+        Self::handshake(options, stream, known_hosts, policy, Some(via)).await
+    }
+
+    async fn handshake(
+        options: &ConnectOptions,
+        stream: BoxedStream,
+        known_hosts: KnownHostsStore,
+        policy: Arc<dyn HostKeyPolicy>,
+        via: Option<Arc<Session>>,
+    ) -> Result<Self> {
         let known = known_hosts
             .load()?
             .known_algorithms(&options.host, options.port);
@@ -449,7 +488,6 @@ impl Session {
             nodelay: true,
             ..Default::default()
         };
-        let stream = connector.connect(&options.host, options.port).await?;
         let shared = Arc::new(Mutex::new(Shared::default()));
         let handler = Handler {
             host: options.host.clone(),
@@ -465,7 +503,33 @@ impl Session {
             user: options.user.clone(),
             algorithms: options.algorithms.clone(),
             shared,
+            name: host_name(&options.host, options.port),
+            via,
         })
+    }
+
+    /// Open a TCP connection from this server to `host:port` (an SSH
+    /// `direct-tcpip` channel) and return it as a stream. The server
+    /// resolves the name and makes the connection; used for jump hosts and
+    /// local port forwarding.
+    ///
+    /// # Errors
+    /// [`Error::TunnelRefused`] if the server cannot or will not connect
+    /// (for example `AllowTcpForwarding no`, or nothing listens there).
+    pub async fn open_tunnel(&self, host: &str, port: u16) -> Result<BoxedStream> {
+        match self
+            .handle
+            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+            .await
+        {
+            Ok(channel) => Ok(Box::new(channel.into_stream())),
+            Err(russh::Error::ChannelOpenFailure(reason)) => Err(Error::TunnelRefused {
+                server: self.name.clone(),
+                destination: host_name(&sanitize::single_line(host), port),
+                reason: tunnel_failure(&reason).to_owned(),
+            }),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The server's authentication banner, sanitised, if it sent one.
@@ -685,10 +749,11 @@ impl Session {
         Ok(out)
     }
 
-    /// `true` once the connection is closed.
+    /// `true` once the connection is closed, or a jump host it runs
+    /// through is.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.handle.is_closed()
+        self.handle.is_closed() || self.via.as_ref().is_some_and(|v| v.is_closed())
     }
 
     /// Close the connection.
@@ -755,6 +820,18 @@ impl PtyRequest {
             )
             .await?;
         Ok(())
+    }
+}
+
+fn tunnel_failure(reason: &russh::ChannelOpenFailure) -> &'static str {
+    match reason {
+        russh::ChannelOpenFailure::AdministrativelyProhibited => {
+            "not allowed (port forwarding may be disabled on the server)"
+        }
+        russh::ChannelOpenFailure::ConnectFailed => "connection failed",
+        russh::ChannelOpenFailure::UnknownChannelType => "not supported by the server",
+        russh::ChannelOpenFailure::ResourceShortage => "the server is out of resources",
+        russh::ChannelOpenFailure::Other { .. } => "refused",
     }
 }
 

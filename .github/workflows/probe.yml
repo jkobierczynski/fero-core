@@ -49,7 +49,7 @@ jobs:
             Set-Service ssh-agent -StartupType Manual; Start-Service ssh-agent
             Get-Service ssh-agent | % { "$($_.Status)" }
             C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N '' -f $env:RUNNER_TEMP\k
-            C:\Windows\System32\OpenSSH\ssh-add.exe $env:RUNNER_TEMP\k < $null
+            $null | C:\Windows\System32\OpenSSH\ssh-add.exe $env:RUNNER_TEMP\k
             C:\Windows\System32\OpenSSH\ssh-add.exe -l
             "pipe: " + (Test-Path \\.\pipe\openssh-ssh-agent)
           } 2>&1 | Out-String

@@ -664,10 +664,11 @@ pub enum Event {
         /// The pane.
         pane: PaneId,
     },
-    /// The current contents of a pane that existed before attaching, as
-    /// terminal bytes to feed into a fresh terminal of the pane's size:
-    /// scrollback, screen, cursor and modes. Comes before any
-    /// [`Event::PaneOutput`] for the pane.
+    /// The current contents of a pane, as terminal bytes to feed into a
+    /// fresh terminal of the pane's size: scrollback, screen, cursor and
+    /// modes. Sent for panes that existed before attaching (before any
+    /// [`Event::PaneOutput`] for them) and again after a pane is resized,
+    /// to replace the old terminal.
     PaneSnapshot {
         /// The pane.
         pane: PaneId,
@@ -979,24 +980,33 @@ impl Controller {
         existing: bool,
         out: &mut Vec<Event>,
     ) {
-        let old: HashSet<PaneId> = self
-            .windows
-            .get(&window)
-            .and_then(|w| w.layout.as_ref())
+        let old_layout = self.windows.get(&window).and_then(|w| w.layout.clone());
+        let old: HashSet<PaneId> = old_layout
+            .as_ref()
             .map(|l| l.panes().into_iter().collect())
             .unwrap_or_default();
         let panes = layout.panes();
         if let Some(w) = self.windows.get_mut(&window) {
             w.layout = Some(layout.clone());
         }
-        out.push(Event::Layout { window, layout });
         for p in &old {
             if !panes.contains(p) {
                 self.live.remove(p);
                 self.early.remove(p);
             }
         }
-        for p in panes {
+        for &p in &panes {
+            // A resized pane is captured again: tmux reflows its own copy of
+            // the screen and sends nothing, and a local reflow would differ.
+            let resized = old_layout
+                .as_ref()
+                .and_then(|l| l.find(p))
+                .zip(layout.find(p))
+                .is_some_and(|(o, n)| (o.cols, o.rows) != (n.cols, n.rows));
+            if resized && self.live.remove(&p) {
+                self.request_snapshot(p);
+                continue;
+            }
             if old.contains(&p) || self.live.contains(&p) || self.snapshots.contains_key(&p) {
                 continue;
             }
@@ -1011,6 +1021,14 @@ impl Controller {
                 }
             }
         }
+        // The layout comes first, so the UI has a terminal for the output.
+        let pos = out.len()
+            - out
+                .iter()
+                .rev()
+                .take_while(|e| matches!(e, Event::PaneOutput { .. }))
+                .count();
+        out.insert(pos, Event::Layout { window, layout });
     }
 
     fn request_snapshot(&mut self, pane: PaneId) {
@@ -1435,7 +1453,20 @@ mod tests {
         ));
         assert!(matches!(&ev[0], Event::Layout { .. }));
         assert_eq!(c.window_of(PaneId(1)), Some(WindowId(0)));
-        assert!(c.take_output().is_empty());
+        // Pane 0 got narrower: captured again. Output from before the
+        // capture is part of it; output after it follows the snapshot.
+        let cmd = String::from_utf8(c.take_output()).unwrap();
+        assert!(cmd.starts_with("capture-pane -p -e -t %0 "), "{cmd}");
+        assert!(c.handle(note(r"%output %0 during")).is_empty());
+        assert!(c.handle(reply(&["$ early"])).is_empty());
+        assert!(c.handle(note(r"%output %0 after")).is_empty());
+        assert!(c.handle(reply(&[])).is_empty());
+        let ev = c.handle(reply(&["0 1 0 1 0 0 0 0 0 0 0 1 0 23 24"]));
+        let Event::PaneSnapshot { data, .. } = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        assert!(data.ends_with(b"after"));
+        assert!(!data.windows(6).any(|w| w == b"during"));
         // A new window: described by a query; its early output is kept.
         assert!(c.handle(note("%window-add @1")).is_empty());
         assert!(c.handle(note(r"%output %2 prompt")).is_empty());

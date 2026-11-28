@@ -166,14 +166,19 @@ fn control_mode_attach_type_split_detach_reattach() {
         c.flush().await;
         let mut term = Terminal::new(80, 24, TerminalSettings::default());
         let mut all = ev.clone();
+        // Output can arrive in any number of pieces.
+        let mut echoed = String::new();
         let ev = c
             .until("the echo", |e| {
-                matches!(e, Event::PaneOutput { data, .. } if String::from_utf8_lossy(data).contains("fero-42\r\n"))
+                if let Event::PaneOutput { data, .. } = e {
+                    echoed.push_str(&String::from_utf8_lossy(data));
+                }
+                echoed.contains("fero-42\r\n")
             })
             .await;
         all.extend(ev);
         let text = screen(&mut term, &all, pane);
-        assert!(text.lines().any(|l| l.trim_end() == "fero-42"), "{text}");
+        assert!(text.lines().any(|l| l.trim_end().ends_with("fero-42") && !l.contains("echo")), "{text}");
 
         // Split: a second pane, side by side.
         c.ctrl.split(pane, Split::Right);
@@ -221,7 +226,7 @@ fn control_mode_attach_type_split_detach_reattach() {
         let mut term = Terminal::new(left.cols, left.rows, TerminalSettings::default());
         let text = screen(&mut term, &ev, pane);
         assert!(
-            text.lines().any(|l| l.trim_end() == "fero-42"),
+            text.lines().any(|l| l.trim_end().ends_with("fero-42") && !l.contains("echo")),
             "restored screen:\n{text}"
         );
 

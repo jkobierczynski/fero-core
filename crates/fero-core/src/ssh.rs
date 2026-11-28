@@ -137,6 +137,14 @@ pub struct ConnectOptions {
     pub algorithms: AlgorithmPolicy,
     /// Send a keepalive after this much silence from the server.
     pub keepalive_interval: Option<Duration>,
+    /// Unanswered keepalives before the connection counts as lost
+    /// (OpenSSH's `ServerAliveCountMax`, default 3).
+    pub keepalive_max: usize,
+    /// Give up if the TCP connection, the server's banner and the key
+    /// exchange take longer than this (`ConnectTimeout`); `None` waits as
+    /// long as the network does. Authentication is not included: it may
+    /// wait for the user.
+    pub connect_timeout: Option<Duration>,
 }
 
 impl ConnectOptions {
@@ -148,6 +156,8 @@ impl ConnectOptions {
             user: user.into(),
             algorithms: AlgorithmPolicy::default(),
             keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 3,
+            connect_timeout: Some(Duration::from_secs(30)),
         }
     }
 
@@ -325,6 +335,38 @@ struct Shared {
     /// Remote forwards this side asked for, so connections the server
     /// opens for them can be told from ones nobody asked for.
     remote_forwards: Vec<RemoteEntry>,
+    /// How the connection ended, once it has.
+    end: Option<SessionEnd>,
+}
+
+/// How a connection ended, from [`Session::end_reason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionEnd {
+    /// The server said goodbye (`SSH_MSG_DISCONNECT`): it, or someone on
+    /// it, ended the session.
+    ServerDisconnected {
+        /// The reason code, for example `ByApplication`.
+        reason: String,
+        /// The server's message, sanitised.
+        message: String,
+    },
+    /// The transport broke or keepalives went unanswered: the network
+    /// went away, the laptop slept, the server rebooted without a word.
+    Lost(String),
+}
+
+impl SessionEnd {
+    /// Whether this looks like a dropped connection worth reconnecting:
+    /// a lost transport, or a server that reported a lost connection
+    /// itself. A server that ended the session on purpose is not.
+    #[must_use]
+    pub fn is_drop(&self) -> bool {
+        match self {
+            SessionEnd::Lost(_) => true,
+            SessionEnd::ServerDisconnected { reason, .. } => reason == "ConnectionLost",
+        }
+    }
 }
 
 struct RemoteEntry {
@@ -442,6 +484,23 @@ impl client::Handler for Handler {
             });
         }
         Ok(())
+    }
+
+    async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<()> {
+        let (end, result) = match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => (
+                SessionEnd::ServerDisconnected {
+                    reason: format!("{:?}", info.reason_code),
+                    message: sanitize::single_line(&info.message),
+                },
+                Ok(()),
+            ),
+            client::DisconnectReason::Error(e) => (SessionEnd::Lost(e.to_string()), Err(e)),
+        };
+        if let Ok(mut s) = self.shared.lock() {
+            s.end.get_or_insert(end);
+        }
+        result
     }
 
     async fn auth_banner(&mut self, banner: &str, _session: &mut client::Session) -> Result<()> {
@@ -587,8 +646,11 @@ impl Session {
         known_hosts: KnownHostsStore,
         policy: Arc<dyn HostKeyPolicy>,
     ) -> Result<Self> {
-        let stream = connector.connect(&options.host, options.port).await?;
-        Self::handshake(options, stream, known_hosts, policy, None).await
+        with_timeout(options.connect_timeout, &options.host, async {
+            let stream = connector.connect(&options.host, options.port).await?;
+            Self::handshake(options, stream, known_hosts, policy, None).await
+        })
+        .await
     }
 
     /// Connect to `options.host` through the jump host `via` (SSH
@@ -610,8 +672,11 @@ impl Session {
         known_hosts: KnownHostsStore,
         policy: Arc<dyn HostKeyPolicy>,
     ) -> Result<Self> {
-        let stream = via.open_tunnel(&options.host, options.port).await?;
-        Self::handshake(options, stream, known_hosts, policy, Some(via)).await
+        with_timeout(options.connect_timeout, &options.host, async {
+            let stream = via.open_tunnel(&options.host, options.port).await?;
+            Self::handshake(options, stream, known_hosts, policy, Some(via)).await
+        })
+        .await
     }
 
     async fn handshake(
@@ -628,6 +693,7 @@ impl Session {
             client_id: SshId::Standard(Cow::Borrowed(CLIENT_ID)),
             preferred: options.algorithms.preferred(&known),
             keepalive_interval: options.keepalive_interval,
+            keepalive_max: options.keepalive_max.max(1),
             nodelay: true,
             ..Default::default()
         };
@@ -1000,6 +1066,20 @@ impl Session {
         Ok(out)
     }
 
+    /// How the connection ended (`None` while it is open, or after
+    /// [`Session::disconnect`]). A jump host's end counts as this
+    /// connection's.
+    #[must_use]
+    pub fn end_reason(&self) -> Option<SessionEnd> {
+        let own = self.shared.lock().ok().and_then(|s| s.end.clone());
+        own.or_else(|| self.via.as_ref().and_then(|v| v.end_reason()))
+            .or_else(|| {
+                // Closed without a word from russh: the transport went.
+                self.is_closed()
+                    .then(|| SessionEnd::Lost("the connection closed".into()))
+            })
+    }
+
     /// `true` once the connection is closed, or a jump host it runs
     /// through is.
     #[must_use]
@@ -1071,6 +1151,23 @@ impl PtyRequest {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Run `f`, failing with [`Error::Timeout`] after `limit`.
+async fn with_timeout<T>(
+    limit: Option<Duration>,
+    host: &str,
+    f: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match limit {
+        Some(d) => tokio::time::timeout(d, f).await.unwrap_or_else(|_| {
+            Err(Error::Timeout {
+                host: sanitize::single_line(host),
+                seconds: d.as_secs(),
+            })
+        }),
+        None => f.await,
     }
 }
 

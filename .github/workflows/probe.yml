@@ -5,6 +5,7 @@ permissions: { contents: read }
 jobs:
   win:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: inventory
         shell: pwsh
@@ -43,10 +44,12 @@ jobs:
         continue-on-error: true
         run: |
           $o = & {
+            # Fail instead of prompting for a passphrase.
+            $env:SSH_ASKPASS_REQUIRE = 'never'
             Set-Service ssh-agent -StartupType Manual; Start-Service ssh-agent
             Get-Service ssh-agent | % { "$($_.Status)" }
-            C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N '""' -f $env:RUNNER_TEMP\k
-            C:\Windows\System32\OpenSSH\ssh-add.exe $env:RUNNER_TEMP\k
+            C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N '' -f $env:RUNNER_TEMP\k
+            C:\Windows\System32\OpenSSH\ssh-add.exe $env:RUNNER_TEMP\k < $null
             C:\Windows\System32\OpenSSH\ssh-add.exe -l
             "pipe: " + (Test-Path \\.\pipe\openssh-ssh-agent)
           } 2>&1 | Out-String
@@ -54,6 +57,7 @@ jobs:
           Write-Output "::notice title=win-agent::$o"
   mac:
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - run: |
           d=$(mktemp -d); cd $d

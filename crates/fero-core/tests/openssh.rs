@@ -301,19 +301,23 @@ fn exec_with_pty_renders_colours_into_the_grid() {
     };
     block_on(async {
         let s = sshd.connect_authenticated().await;
-        // Win32-OpenSSH (the Windows test server) rebuilds the command line
-        // for `bash -c` and mangles quotes and backslashes, so there the same
-        // escape sequences are sent base64-encoded.
-        // Its ConPTY also drops the output of a command that exits right
-        // away (the stock ssh.exe client sees the same, see
-        // scripts/run-example.sh), so wait a moment before exiting.
-        let command = if cfg!(windows) {
-            "echo G1szMW1yZWQbWzBtIBtbMzg7MjsxMDsyMDszMG10cnVlG1swbQo= | base64 -d; uname -a; sleep 1"
-        } else {
-            r"printf '\033[31mred\033[0m \033[38;2;10;20;30mtrue\033[0m\n'; uname -a"
-        };
+        // Run the commands from a script so the exec command is one word:
+        // Win32-OpenSSH (the Windows test server) passes a PTY exec command
+        // to `bash -c` unquoted, so only its first word would run.
+        let script = sshd.dir.0.join("colours.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '\\033[31mred\\033[0m \\033[38;2;10;20;30mtrue\\033[0m\\n'\nuname -a\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = support::cfg_path(&script);
         let mut ch = s
-            .open_exec(command, Some(&PtyRequest::new(120, 10)))
+            .open_exec(&command, Some(&PtyRequest::new(120, 10)))
             .await
             .unwrap();
         let mut term = Terminal::new(120, 10, TerminalSettings::default());

@@ -181,10 +181,21 @@ fn refused_tunnels() {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let Err(err) = jump.open_tunnel("127.0.0.1", closed).await else {
-            panic!("a tunnel to a closed port opened");
-        };
-        assert!(matches!(err, Error::TunnelRefused { .. }), "{err}");
+        // OpenSSH refuses the channel; Win32-OpenSSH opens it and closes it
+        // when its own connection fails. Either way no data comes through.
+        match jump.open_tunnel("127.0.0.1", closed).await {
+            Err(Error::TunnelRefused { .. }) => {}
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(mut stream) => {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 16];
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf))
+                        .await
+                        .expect("the tunnel to a closed port did not end");
+                assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+            }
+        }
         // The connection survives a refused tunnel.
         assert!(!jump.is_closed());
     });

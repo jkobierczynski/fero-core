@@ -513,6 +513,10 @@ impl Session {
     /// resolves the name and makes the connection; used for jump hosts and
     /// local port forwarding.
     ///
+    /// Some servers (Win32-OpenSSH) confirm the tunnel before their own
+    /// connection is made; if that then fails, the stream ends at once
+    /// (reads return end of file) instead of this returning an error.
+    ///
     /// # Errors
     /// [`Error::TunnelRefused`] if the server cannot or will not connect
     /// (for example `AllowTcpForwarding no`, or nothing listens there).

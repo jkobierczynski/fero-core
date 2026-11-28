@@ -1,0 +1,51 @@
+# Throwaway: probe sshd/ssh-agent availability on runners. Not for merge.
+name: probe
+on: { push: { branches: ["hermes/probe-ci-sshd"] } }
+permissions: { contents: read }
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Get-ChildItem C:\Windows\System32\OpenSSH -ErrorAction SilentlyContinue | Select Name
+          Test-Path 'C:\Program Files\Git\usr\bin\sshd.exe'
+          Get-Service ssh-agent,sshd -ErrorAction SilentlyContinue | Format-Table Name,Status,StartType
+          Get-WindowsCapability -Online -Name OpenSSH.Server* | Format-Table Name,State
+          [System.Environment]::OSVersion.Version
+      - name: git-bash sshd unprivileged
+        shell: bash
+        run: |
+          set -x
+          d=$(mktemp -d); cd $d
+          /usr/bin/ssh-keygen -q -t ed25519 -N '' -f host
+          /usr/bin/ssh-keygen -q -t ed25519 -N '' -f user
+          cp user.pub authorized_keys
+          printf 'Port 2222\nListenAddress 127.0.0.1\nHostKey %s/host\nAuthorizedKeysFile %s/authorized_keys\nPidFile %s/pid\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' $d $d $d > cfg
+          /usr/bin/sshd -t -f cfg; echo "sshd -t rc=$?"
+          /usr/bin/sshd -D -e -f cfg > log 2>&1 &
+          sleep 3
+          /usr/bin/ssh -i user -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=$d/kh -o BatchMode=yes $(whoami)@127.0.0.1 'uname -a; echo $SHELL' ; echo "ssh rc=$?"
+          cat log
+      - name: win32 ssh-agent
+        shell: pwsh
+        run: |
+          Set-Service ssh-agent -StartupType Manual; Start-Service ssh-agent
+          Get-Service ssh-agent
+          C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N '""' -f $env:RUNNER_TEMP\k
+          C:\Windows\System32\OpenSSH\ssh-add.exe $env:RUNNER_TEMP\k
+          C:\Windows\System32\OpenSSH\ssh-add.exe -l
+          Test-Path \\.\pipe\openssh-ssh-agent
+  mac:
+    runs-on: macos-latest
+    steps:
+      - run: |
+          set -x
+          sw_vers; ls -la /usr/sbin/sshd /usr/bin/ssh-agent; /usr/sbin/sshd -V 2>&1 | head -1 || true
+          d=$(mktemp -d); cd $d
+          ssh-keygen -q -t ed25519 -N '' -f host; ssh-keygen -q -t ed25519 -N '' -f user; cp user.pub authorized_keys
+          printf 'Port 2222\nListenAddress 127.0.0.1\nHostKey %s/host\nAuthorizedKeysFile %s/authorized_keys\nPidFile %s/pid\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' $d $d $d > cfg
+          /usr/sbin/sshd -D -e -f cfg > log 2>&1 &
+          sleep 3
+          ssh -i user -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=$d/kh -o BatchMode=yes $(whoami)@127.0.0.1 'uname -a; echo $SHELL; which tmux vim htop'; echo "ssh rc=$?"
+          cat log

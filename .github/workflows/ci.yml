@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main, "hermes/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Minimum supported macOS is 13 (docs/PROJECT.md §10).
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  ci:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-22.04 is the oldest supported Linux; ubuntu-latest per the brief.
+        os: [ubuntu-latest, ubuntu-22.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: SPDX headers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          missing=$(git ls-files '*.rs' | while read -r f; do
+            head -n 3 "$f" | grep -q 'SPDX-License-Identifier: Apache-2.0' || echo "$f"
+          done)
+          if [ -n "$missing" ]; then
+            echo "Missing SPDX header:"; echo "$missing"; exit 1
+          fi
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --locked
+
+      - name: audit
+        run: cargo audit --deny warnings
+
+      - name: deny
+        run: cargo deny --locked check

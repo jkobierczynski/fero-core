@@ -1,0 +1,52 @@
+# cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
+#
+# Policy (docs/PROJECT.md §5): licence allowlist compatible with Apache-2.0,
+# no GPL / LGPL / AGPL, crates.io only, no yanked or vulnerable crates.
+
+[graph]
+# Check the dependency graph for every platform we ship on, not just the host.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Every ignored advisory needs a comment with the reason and a review date.
+ignore = []
+
+[licenses]
+version = 2
+# MPL-2.0 is accepted for *unmodified* dependencies only. Any patched or
+# vendored MPL-2.0 code needs Jurgen's approval.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.93
+# The allowlist is a policy, not an inventory; unused entries are fine.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace-internal path dependencies (publish = false) are not wildcards.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

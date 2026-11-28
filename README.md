@@ -6,9 +6,9 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 (cross-platform) and [FeroSSH](https://github.com/jkobierczynski/FeroSSH)
 (Windows, Win32, AppContainer).
 
-> **Status:** phase 7. SSH connections, authentication, host key
+> **Status:** phase 8. SSH connections, authentication, host key
 > verification, PTY/exec channels, the terminal grid, SFTP, tmux control
-> mode, jump hosts and port forwarding work. Pre-release: the API will still change.
+> mode, jump hosts, port forwarding and `~/.ssh/config` hosts work. Pre-release: the API will still change.
 
 ## Modules
 
@@ -23,6 +23,7 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 | `tmux`     | tmux control mode (`tmux -CC`, tmux 3.0+): windows, layouts, panes | phase 5 |
 | `config`   | session/profile model (serde), jump host routes             | phase 3, 6 |
 | `forward`  | port forward model, SOCKS 4/5 handshake, stream copying    | phase 7 |
+| `ssh_config` | OpenSSH `ssh_config` (Host, Match, Include, ProxyJump, forwards) as profiles; ported from FeroSSH | phase 8 |
 
 
 ## Security defaults

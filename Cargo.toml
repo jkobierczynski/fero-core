@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/fero-core"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Jurgen Kobierczynski"]
+repository = "https://github.com/jkobierczynski/fero-core"
+
+[workspace.lints.rust]
+# Unsafe needs a local #[allow(unsafe_code)] plus a written justification.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

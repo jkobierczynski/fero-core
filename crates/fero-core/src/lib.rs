@@ -7,6 +7,7 @@
 //! - [`ssh`]: connections, host key verification, authentication, channels
 //! - [`hostkeys`]: `known_hosts` parsing and strict verification
 //! - [`sftp`]: file browsing and transfers with progress and resume
+//! - [`forward`]: port forward model, SOCKS handshake, stream copying
 //! - [`term`]: VT parsing and screen grid (`alacritty_terminal`)
 //! - [`tmux`]: tmux control mode (`tmux -CC`) protocol and session tracking
 //! - [`traits`]: storage, secrets, network connector and agent abstractions
@@ -19,6 +20,7 @@
 
 pub mod config;
 pub mod error;
+pub mod forward;
 pub mod hostkeys;
 pub mod sanitize;
 pub mod sftp;

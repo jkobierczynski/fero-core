@@ -322,7 +322,47 @@ pub struct Negotiated {
 struct Shared {
     banner: Option<String>,
     negotiated: Option<Negotiated>,
+    /// Remote forwards this side asked for, so connections the server
+    /// opens for them can be told from ones nobody asked for.
+    remote_forwards: Vec<RemoteEntry>,
 }
+
+struct RemoteEntry {
+    id: u64,
+    address: String,
+    port: u32,
+    sender: tokio::sync::mpsc::Sender<ForwardedConnection>,
+}
+
+impl Shared {
+    /// The forward a `forwarded-tcpip` channel belongs to: same address
+    /// and port, or the only forward on that port (servers may report the
+    /// address differently, e.g. `127.0.0.1` for `localhost`).
+    fn remote_for(
+        &self,
+        address: &str,
+        port: u32,
+    ) -> Option<tokio::sync::mpsc::Sender<ForwardedConnection>> {
+        let on_port: Vec<_> = self
+            .remote_forwards
+            .iter()
+            .filter(|e| e.port == port)
+            .collect();
+        on_port
+            .iter()
+            .find(|e| e.address.eq_ignore_ascii_case(address))
+            .or(if on_port.len() == 1 {
+                on_port.first()
+            } else {
+                None
+            })
+            .map(|e| e.sender.clone())
+    }
+}
+
+/// How many accepted connections may wait for the application per remote
+/// forward; more are refused.
+const REMOTE_QUEUE: usize = 32;
 
 struct Handler {
     host: String,
@@ -409,6 +449,109 @@ impl client::Handler for Handler {
             s.banner = Some(sanitize::multi_line(banner));
         }
         Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        let sender = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.remote_for(connected_address, connected_port));
+        // Refuse connections for forwards nobody asked for (a server must
+        // not be able to make this side connect anywhere on its own), and
+        // ones the application is too slow to take.
+        let permit = sender.as_ref().and_then(|s| s.try_reserve().ok());
+        let Some(permit) = permit else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        permit.send(ForwardedConnection {
+            originator_address: sanitize::single_line(originator_address),
+            originator_port: u16::try_from(originator_port).unwrap_or(0),
+            stream: Box::new(channel.into_stream()),
+        });
+        Ok(())
+    }
+}
+
+/// A connection the server accepted for a [`RemoteForward`]. Connect it to
+/// the forward's target and [`pump`](crate::forward::pump) the two.
+#[non_exhaustive]
+pub struct ForwardedConnection {
+    /// Who connected to the server (sanitised server text).
+    pub originator_address: String,
+    /// Their port.
+    pub originator_port: u16,
+    /// The connection.
+    pub stream: BoxedStream,
+}
+
+impl std::fmt::Debug for ForwardedConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardedConnection")
+            .field("originator_address", &self.originator_address)
+            .field("originator_port", &self.originator_port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A port the server listens on for this side (`ssh -R`), from
+/// [`Session::request_remote_forward`]. Dropping it stops accepting its
+/// connections; [`Session::cancel_remote_forward`] also tells the server
+/// to stop listening.
+pub struct RemoteForward {
+    id: u64,
+    address: String,
+    port: u16,
+    receiver: tokio::sync::mpsc::Receiver<ForwardedConnection>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl std::fmt::Debug for RemoteForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteForward")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteForward {
+    /// The address the server listens on, as requested.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// The port the server listens on (the one it chose, if 0 was asked).
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The next connection; `None` once the session has closed.
+    pub async fn accept(&mut self) -> Option<ForwardedConnection> {
+        self.receiver.recv().await
+    }
+}
+
+impl Drop for RemoteForward {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.remote_forwards.retain(|e| e.id != self.id);
+        }
     }
 }
 
@@ -521,9 +664,30 @@ impl Session {
     /// [`Error::TunnelRefused`] if the server cannot or will not connect
     /// (for example `AllowTcpForwarding no`, or nothing listens there).
     pub async fn open_tunnel(&self, host: &str, port: u16) -> Result<BoxedStream> {
+        self.open_tunnel_from(host, port, "127.0.0.1", 0).await
+    }
+
+    /// [`Session::open_tunnel`] for a forwarded connection: `originator`
+    /// and `originator_port` say who connected locally (the server may log
+    /// them).
+    ///
+    /// # Errors
+    /// As [`Session::open_tunnel`].
+    pub async fn open_tunnel_from(
+        &self,
+        host: &str,
+        port: u16,
+        originator: &str,
+        originator_port: u16,
+    ) -> Result<BoxedStream> {
         match self
             .handle
-            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+            .channel_open_direct_tcpip(
+                host,
+                u32::from(port),
+                originator,
+                u32::from(originator_port),
+            )
             .await
         {
             Ok(channel) => Ok(Box::new(channel.into_stream())),
@@ -534,6 +698,89 @@ impl Session {
             }),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Ask the server to listen on `address:port` and pass each connection
+    /// to this side (`ssh -R`; a `tcpip-forward` request). Port 0 lets the
+    /// server choose; [`RemoteForward::port`] says which. Whether the
+    /// server listens beyond its loopback interface is up to its
+    /// `GatewayPorts` setting.
+    ///
+    /// Connections the server opens for ports nobody asked for are always
+    /// refused.
+    ///
+    /// # Errors
+    /// [`Error::ForwardRefused`] if the server declines (for example
+    /// `AllowTcpForwarding local`, or the port is in use there).
+    pub async fn request_remote_forward(&self, address: &str, port: u16) -> Result<RemoteForward> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (sender, receiver) = tokio::sync::mpsc::channel(REMOTE_QUEUE);
+        let register = |port: u32| {
+            if let Ok(mut s) = self.shared.lock() {
+                s.remote_forwards.push(RemoteEntry {
+                    id,
+                    address: address.to_owned(),
+                    port,
+                    sender: sender.clone(),
+                });
+            }
+        };
+        let unregister = || {
+            if let Ok(mut s) = self.shared.lock() {
+                s.remote_forwards.retain(|e| e.id != id);
+            }
+        };
+        // Register a fixed port first, so a connection arriving right after
+        // the server's reply is not refused.
+        if port != 0 {
+            register(u32::from(port));
+        }
+        let bound = match self.handle.tcpip_forward(address, u32::from(port)).await {
+            Ok(bound) => bound,
+            Err(russh::Error::RequestDenied) => {
+                unregister();
+                return Err(Error::ForwardRefused {
+                    server: self.name.clone(),
+                    listen: listen_name(&sanitize::single_line(address), port),
+                });
+            }
+            Err(e) => {
+                unregister();
+                return Err(e.into());
+            }
+        };
+        let port = if port == 0 {
+            let chosen = u16::try_from(bound).map_err(|_| Error::ForwardRefused {
+                server: self.name.clone(),
+                listen: format!("{address}: invalid port {bound}"),
+            })?;
+            register(bound);
+            chosen
+        } else {
+            port
+        };
+        Ok(RemoteForward {
+            id,
+            address: address.to_owned(),
+            port,
+            receiver,
+            shared: self.shared.clone(),
+        })
+    }
+
+    /// Tell the server to stop listening for `forward`, and stop accepting
+    /// its connections. Connections already open stay open.
+    ///
+    /// # Errors
+    /// If the server refuses or the connection is gone.
+    pub async fn cancel_remote_forward(&self, forward: RemoteForward) -> Result<()> {
+        let (address, port) = (forward.address.clone(), forward.port);
+        drop(forward);
+        self.handle
+            .cancel_tcpip_forward(address, u32::from(port))
+            .await
+            .map_err(Error::from)
     }
 
     /// The server's authentication banner, sanitised, if it sent one.
@@ -824,6 +1071,20 @@ impl PtyRequest {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// `addr:port`, `[v6]:port`, or `addr (any port)` for port 0.
+fn listen_name(address: &str, port: u16) -> String {
+    let addr = if address.contains(':') {
+        format!("[{address}]")
+    } else {
+        address.to_owned()
+    };
+    if port == 0 {
+        format!("{addr} (any port)")
+    } else {
+        format!("{addr}:{port}")
     }
 }
 

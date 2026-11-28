@@ -839,6 +839,25 @@ impl Controller {
         }
     }
 
+    /// Press a key in `pane` by its tmux name (`Up`, `C-Left`, `S-F5`,
+    /// `PPage`, `BTab`, …). tmux encodes it for the program in the pane
+    /// (its terminal type and modes), which raw bytes cannot do: inside
+    /// tmux, Home is `ESC [1~`, not xterm's `ESC O H`. Names with
+    /// characters other than letters, digits and `-` are refused (returns
+    /// `false`).
+    pub fn send_key(&mut self, pane: PaneId, name: &str) -> bool {
+        let valid = !name.is_empty()
+            && name.len() <= 32
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if valid {
+            self.command(
+                &format!("send-keys -t {pane} {name}"),
+                Expect::Plain(format!("send-keys -t {pane} {name}")),
+            );
+        }
+        valid
+    }
+
     /// Set the client size: the area the windows are drawn in. Sent once
     /// attached.
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -1554,6 +1573,13 @@ mod tests {
                 command: "rename-window -t @2 'x'\\''; kill-server'".into(),
                 message: "can't find window: @2".into()
             }]
+        );
+        assert!(c.send_key(PaneId(3), "C-S-Up"));
+        assert!(!c.send_key(PaneId(3), "Up; kill-server"));
+        assert!(!c.send_key(PaneId(3), ""));
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "send-keys -t %3 C-S-Up\n"
         );
         c.send_keys(PaneId(0), &[b'a'; 300]);
         assert_eq!(

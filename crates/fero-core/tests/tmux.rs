@@ -195,6 +195,25 @@ fn control_mode_attach_type_split_detach_reattach() {
             "{text}"
         );
 
+        // Named keys are encoded by tmux for the pane's terminal type
+        // (Home is ESC [1~ for TERM=screen or tmux, not xterm's ESC O H).
+        c.ctrl.send_keys(pane, b"cat -v\r");
+        c.flush().await;
+        assert!(c.ctrl.send_key(pane, "Home"));
+        c.ctrl.send_keys(pane, b"\r");
+        c.flush().await;
+        let mut seen = String::new();
+        c.until("cat -v showing Home", |e| {
+            if let Event::PaneOutput { data, .. } = e {
+                seen.push_str(&String::from_utf8_lossy(data));
+            }
+            seen.contains("^[[1~") || seen.contains("^[[H")
+        })
+        .await;
+        assert!(seen.contains("^[[1~"), "{seen:?}");
+        c.ctrl.send_keys(pane, b"\x03");
+        c.flush().await;
+
         // Split: a second pane, side by side.
         c.ctrl.split(pane, Split::Right);
         c.flush().await;

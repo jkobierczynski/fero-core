@@ -79,6 +79,17 @@ pub enum Error {
         reason: String,
     },
 
+    /// A server refused to listen for a remote port forward.
+    #[error(
+        "{server} refused to listen on {listen} (remote forwarding may be disabled, or the port is in use)"
+    )]
+    ForwardRefused {
+        /// The server (`host` or `[host]:port`).
+        server: String,
+        /// The address and port asked for.
+        listen: String,
+    },
+
     /// The user cancelled an authentication prompt.
     #[error("authentication cancelled")]
     AuthCancelled,

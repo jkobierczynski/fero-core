@@ -14,7 +14,11 @@
 //! networking, storage and agent access only through caller-provided
 //! traits. See the README for the full list of requirements.
 
+pub mod error;
+pub mod sanitize;
+pub mod traits;
 
+pub use error::{Error, Result};
 
 /// Version of `fero-core`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -5,6 +5,8 @@
 # the headless example against it (uname -a in a PTY, screen grid printed).
 # Usage: scripts/run-example.sh [path-to-sshd]
 set -euo pipefail
+# Tools must fail rather than wait for a passphrase.
+export SSH_ASKPASS_REQUIRE=never
 
 SSHD=${1:-${FERO_TEST_SSHD:-}}
 if [ -z "$SSHD" ]; then
@@ -22,8 +24,8 @@ D=$(mktemp -d)
 if command -v cygpath >/dev/null; then DM=$(cygpath -m "$D"); else DM=$D; fi
 trap '[ -f "$D/bgpid" ] && kill "$(cat "$D/bgpid")" 2>/dev/null; rm -rf "$D"' EXIT
 
-"$KEYGEN" -q -t ed25519 -N '' -C host -f "$DM/host"
-"$KEYGEN" -q -t ed25519 -N '' -C user -f "$DM/user"
+"$KEYGEN" -q -t ed25519 -N '' -C host -f "$DM/host" < /dev/null
+"$KEYGEN" -q -t ed25519 -N '' -C user -f "$DM/user" < /dev/null
 cp "$D/user.pub" "$D/authorized_keys"
 PORT=$(( 20000 + RANDOM % 20000 ))
 {

@@ -121,7 +121,11 @@ pub fn keygen(sshd: &Path, dir: &Path, name: &str, kind: &str) -> PathBuf {
     if kind == "rsa" {
         cmd.args(["-b", "3072"]);
     }
-    let out = cmd.stdin(Stdio::null()).output().expect("run ssh-keygen");
+    let out = cmd
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ssh-keygen");
     assert!(out.status.success(), "ssh-keygen failed: {out:?}");
     path
 }

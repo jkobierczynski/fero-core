@@ -25,7 +25,8 @@ jobs:
   ci:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Nothing may hang for GitHub's 6-hour default (jobs take ~3 min).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -81,11 +82,13 @@ jobs:
           Set-Service ssh-agent -StartupType Manual
           Start-Service ssh-agent
           "FERO_TEST_WINDOWS_AGENT=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # ssh-add/ssh-keygen must fail instead of waiting for a passphrase.
+          "SSH_ASKPASS_REQUIRE=never" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FERO_TEST_SSHD=C:\Windows\System32\OpenSSH\sshd.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: test
         shell: bash
-        timeout-minutes: 15
+        timeout-minutes: 8
         run: |
           set -o pipefail
           if ! cargo test --workspace --locked 2>&1 | tee test.log; then
@@ -100,7 +103,7 @@ jobs:
       - name: headless example against sshd
         if: success() || failure()
         shell: bash
-        timeout-minutes: 10
+        timeout-minutes: 5
         run: |
           set -o pipefail
           if ! scripts/run-example.sh 2>&1 | tee example.log; then

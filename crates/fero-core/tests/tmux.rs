@@ -26,6 +26,20 @@ fn tmux_path() -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
+/// Kills the test's tmux server when dropped, also when the test panics.
+struct KillServer {
+    tmux: String,
+    socket: String,
+}
+
+impl Drop for KillServer {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(&self.tmux)
+            .args(["-S", &self.socket, "kill-server"])
+            .output();
+    }
+}
+
 struct Client {
     reader: ChannelReader,
     writer: ChannelWriter,
@@ -134,10 +148,15 @@ fn control_mode_attach_type_split_detach_reattach() {
     let Some(sshd) = Sshd::start(SshdOptions::default()) else {
         return;
     };
-    let socket_name = format!("fero-test-{}", std::process::id());
+    // The socket lives in the test's directory, removed afterwards.
+    let socket_path = format!("{}/tmux.sock", support::cfg_path(&sshd.dir.0));
+    let _guard = KillServer {
+        tmux: tmux.clone(),
+        socket: socket_path.clone(),
+    };
     // A clean server: no user config, a plain shell prompt.
     let new = format!(
-        "{tmux} -L {socket_name} -f /dev/null -CC new-session -s fero -x 80 -y 24 'env PS1=\"$ \" sh'"
+        "{tmux} -S {socket_path} -f /dev/null -CC new-session -s fero -x 80 -y 24 'env PS1=\"$ \" sh'"
     );
     block_on(async {
         let session = sshd.connect_authenticated().await;
@@ -170,7 +189,7 @@ fn control_mode_attach_type_split_detach_reattach() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no server info: {ev:?}"));
-        assert!(socket.ends_with(&socket_name), "{socket}");
+        assert_eq!(socket, socket_path);
 
         // Typing goes through send-keys; the output comes back as %output.
         c.ctrl.send_keys(pane, b"echo fero-$((6*7))\r");

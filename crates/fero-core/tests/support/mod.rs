@@ -223,6 +223,7 @@ impl Sshd {
                      PasswordAuthentication no\n\
                      KbdInteractiveAuthentication no\n\
                      LogLevel VERBOSE\n\
+                     Subsystem sftp internal-sftp\n\
                      {pam}\
                      {extra}\n",
                     host = cfg_path(&host),

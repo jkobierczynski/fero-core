@@ -19,7 +19,7 @@ Shared core library used by [FeroShell](https://github.com/jkobierczynski/FeroSh
 | `term`     | VT parsing and screen grid (alacritty_terminal)            | phase 1 |
 | `traits`   | storage, secrets, network connector and agent abstractions | phase 1, 3 |
 | `sanitize` | cleaning untrusted server strings for display              | phase 1 |
-| `sftp`     | russh-sftp, transfers with resume and progress             | phase 4 |
+| `sftp`     | russh-sftp: browsing, transfers with progress and resume  | phase 4 |
 | `tmux`     | tmux control-mode client                                   | phase 5 |
 | `config`   | session/profile model (serde)                              | phase 3 |
 

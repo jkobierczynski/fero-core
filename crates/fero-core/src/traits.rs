@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
 
 /// A boxed, `Send` future, used where traits need to return futures.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -52,6 +53,9 @@ pub trait AgentConnector: Send + Sync {
 pub enum StorageKey {
     /// The `known_hosts` database, in OpenSSH format.
     KnownHosts,
+    /// The saved session profiles ([`ProfileList`](crate::config::ProfileList)),
+    /// in whatever serde format the application chooses.
+    Profiles,
 }
 
 /// Persistent storage for the core.
@@ -101,6 +105,111 @@ impl Storage for MemoryStorage {
     }
 }
 
+/// Identifies a secret the application may remember for the user.
+///
+/// Passwords are never stored (see the security requirements); only key
+/// passphrases, and only when the user asks for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SecretId {
+    /// The passphrase of an encrypted private key, identified by the SHA-256
+    /// fingerprint of its public key (`SHA256:…`), so it follows the key and
+    /// not the file name.
+    KeyPassphrase {
+        /// SHA-256 fingerprint of the key.
+        fingerprint: String,
+    },
+}
+
+impl SecretId {
+    /// A stable, printable name for this secret, usable as the account name
+    /// in an OS keychain.
+    #[must_use]
+    pub fn account(&self) -> String {
+        match self {
+            SecretId::KeyPassphrase { fingerprint } => format!("key-passphrase:{fingerprint}"),
+        }
+    }
+}
+
+/// A secret store, normally the OS keychain (Windows Credential Manager,
+/// macOS Keychain, Secret Service on Linux).
+///
+/// Calls may block briefly (a D-Bus round trip, a keychain unlock dialog);
+/// call them off the UI thread.
+pub trait Secrets: Send + Sync {
+    /// Read a secret. `Ok(None)` if nothing is stored.
+    fn get(&self, id: &SecretId) -> io::Result<Option<Zeroizing<String>>>;
+
+    /// Store or replace a secret.
+    fn set(&self, id: &SecretId, secret: &str) -> io::Result<()>;
+
+    /// Delete a secret. Deleting a missing secret is not an error.
+    fn delete(&self, id: &SecretId) -> io::Result<()>;
+}
+
+/// A [`Secrets`] store that keeps nothing: every lookup misses and every
+/// write is refused. Use it where remembering secrets is turned off.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoSecrets;
+
+impl Secrets for NoSecrets {
+    fn get(&self, _id: &SecretId) -> io::Result<Option<Zeroizing<String>>> {
+        Ok(None)
+    }
+
+    fn set(&self, _id: &SecretId, _secret: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no secret store is available",
+        ))
+    }
+
+    fn delete(&self, _id: &SecretId) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An in-memory [`Secrets`] store, for tests.
+#[derive(Debug, Default)]
+pub struct MemorySecrets {
+    items: Mutex<HashMap<SecretId, Zeroizing<String>>>,
+}
+
+impl MemorySecrets {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Secrets for MemorySecrets {
+    fn get(&self, id: &SecretId) -> io::Result<Option<Zeroizing<String>>> {
+        let items = self
+            .items
+            .lock()
+            .map_err(|_| io::Error::other("poisoned lock"))?;
+        Ok(items.get(id).cloned())
+    }
+
+    fn set(&self, id: &SecretId, secret: &str) -> io::Result<()> {
+        self.items
+            .lock()
+            .map_err(|_| io::Error::other("poisoned lock"))?
+            .insert(id.clone(), Zeroizing::new(secret.to_owned()));
+        Ok(())
+    }
+
+    fn delete(&self, id: &SecretId) -> io::Result<()> {
+        self.items
+            .lock()
+            .map_err(|_| io::Error::other("poisoned lock"))?
+            .remove(id);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +223,22 @@ mod tests {
             s.read(&StorageKey::KnownHosts).unwrap().as_deref(),
             Some(&b"abc"[..])
         );
+    }
+
+    #[test]
+    fn secret_stores() {
+        let id = SecretId::KeyPassphrase {
+            fingerprint: "SHA256:abc".into(),
+        };
+        assert_eq!(id.account(), "key-passphrase:SHA256:abc");
+        let m = MemorySecrets::new();
+        assert_eq!(m.get(&id).unwrap(), None);
+        m.set(&id, "pw").unwrap();
+        assert_eq!(m.get(&id).unwrap().unwrap().as_str(), "pw");
+        m.delete(&id).unwrap();
+        m.delete(&id).unwrap();
+        assert_eq!(m.get(&id).unwrap(), None);
+        assert!(NoSecrets.set(&id, "pw").is_err());
+        assert_eq!(NoSecrets.get(&id).unwrap(), None);
     }
 }

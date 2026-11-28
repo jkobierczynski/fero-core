@@ -90,6 +90,15 @@ pub enum Error {
         listen: String,
     },
 
+    /// Connecting (TCP, banner, key exchange) took too long.
+    #[error("{host} did not answer within {seconds} seconds")]
+    Timeout {
+        /// The host connected to.
+        host: String,
+        /// The limit.
+        seconds: u64,
+    },
+
     /// The user cancelled an authentication prompt.
     #[error("authentication cancelled")]
     AuthCancelled,
@@ -117,6 +126,41 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// The kind of the underlying I/O error, if this is one (also inside
+    /// an SSH transport error), for short messages.
+    #[must_use]
+    pub fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Error::Io(e) | Error::Ssh(russh::Error::IO(e)) => Some(e.kind()),
+            _ => None,
+        }
+    }
+
+    /// Whether trying again later may work: the network, the server not
+    /// answering or refusing connections, a jump host that could not
+    /// reach the next hop. Host key problems, refused logins, policy and
+    /// cancellations are not.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Io(_) | Error::Timeout { .. } | Error::TunnelRefused { .. } => true,
+            Error::Ssh(e) => matches!(
+                e,
+                russh::Error::IO(_)
+                    | russh::Error::Disconnect
+                    | russh::Error::ConnectionTimeout
+                    | russh::Error::KeepaliveTimeout
+                    | russh::Error::InactivityTimeout
+                    | russh::Error::SendError
+                    | russh::Error::RecvError
+                    | russh::Error::HUP
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// Kinds of SFTP failure, for messages and decisions in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -135,3 +179,35 @@ pub enum SftpErrorKind {
 
 /// Convenience result type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_errors() {
+        assert!(Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)).is_transient());
+        assert!(
+            Error::Timeout {
+                host: "h".into(),
+                seconds: 30
+            }
+            .is_transient()
+        );
+        assert!(Error::Ssh(russh::Error::KeepaliveTimeout).is_transient());
+        assert_eq!(
+            Error::Ssh(russh::Error::IO(io::ErrorKind::ConnectionRefused.into())).io_kind(),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
+        assert!(
+            !Error::HostKeyChanged {
+                host: "h".into(),
+                presented: "a".into(),
+                expected: vec![],
+            }
+            .is_transient()
+        );
+        assert!(!Error::AuthCancelled.is_transient());
+        assert!(!Error::AlgorithmNotAllowed("ssh-rsa".into()).is_transient());
+    }
+}

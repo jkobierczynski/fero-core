@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::forward::{Forward, ForwardError, MAX_FORWARDS};
 use crate::ssh::{AlgorithmPolicy, ConnectOptions};
 
 /// How a profile authenticates first. If that fails and the server offers
@@ -99,6 +100,9 @@ pub struct Profile {
     /// host through the last. See [`ProfileList::jump_chain`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jump: Vec<JumpHost>,
+    /// Port forwards started on connect. See [`Forward`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
 }
 
 fn default_port() -> u16 {
@@ -157,6 +161,20 @@ pub enum ProfileError {
     /// More than [`MAX_JUMPS`] jump hosts.
     #[error("too many jump hosts (at most {MAX_JUMPS})")]
     TooManyJumps,
+    /// A port forward is not usable.
+    #[error("port forward {forward}: {problem}")]
+    InvalidForward {
+        /// The forward as text (see [`Forward::spec`]).
+        forward: String,
+        /// What is wrong with it.
+        problem: ForwardError,
+    },
+    /// Two forwards listen on the same address and port.
+    #[error("two port forwards listen on {0}")]
+    DuplicateForward(String),
+    /// More than [`MAX_FORWARDS`] port forwards.
+    #[error("too many port forwards (at most {MAX_FORWARDS})")]
+    TooManyForwards,
 }
 
 impl Profile {
@@ -176,6 +194,7 @@ impl Profile {
             keepalive_secs: default_keepalive(),
             tmux_session: String::new(),
             jump: Vec::new(),
+            forwards: Vec::new(),
         }
     }
 
@@ -234,6 +253,24 @@ impl Profile {
                         hop: d.clone(),
                         problem: Box::new(e),
                     })?;
+            }
+        }
+        if self.forwards.len() > MAX_FORWARDS {
+            return Err(ProfileError::TooManyForwards);
+        }
+        let mut listening = std::collections::HashSet::new();
+        for f in &self.forwards {
+            f.validate()
+                .map_err(|problem| ProfileError::InvalidForward {
+                    forward: format!("{} {}", f.kind().label(), f.spec()),
+                    problem,
+                })?;
+            let (addr, port) = f.listen();
+            // Local and dynamic forwards share this computer's ports; remote
+            // ones the server's. Port 0 (server's choice) never clashes.
+            let side = f.kind() == crate::forward::ForwardKind::Remote;
+            if port != 0 && !listening.insert((side, addr.to_ascii_lowercase(), port)) {
+                return Err(ProfileError::DuplicateForward(format!("{addr}:{port}")));
             }
         }
         Ok(())
@@ -464,6 +501,44 @@ mod tests {
         assert_eq!(m.auth, AuthPreference::Agent);
         assert!(!m.allow_rsa_sha2);
         assert_eq!(minimal.version, 1);
+    }
+
+    #[test]
+    fn forwards_are_validated() {
+        use crate::forward::ForwardKind::{Dynamic, Local, Remote};
+        let mut p = Profile::new("web", "web.example.org", "jurgen");
+        p.forwards = vec![
+            Forward::parse(Local, "8080:db:5432").unwrap(),
+            Forward::parse(Dynamic, "1080").unwrap(),
+            // The same port on the server side does not clash with a local one.
+            Forward::parse(Remote, "8080:127.0.0.1:80").unwrap(),
+            Forward::parse(Remote, "0:127.0.0.1:81").unwrap(),
+            Forward::parse(Remote, "0:127.0.0.1:82").unwrap(),
+        ];
+        assert_eq!(p.validate(), Ok(()));
+        let text = toml::to_string(&p).unwrap();
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back.forwards, p.forwards);
+
+        p.forwards.push(Forward::parse(Dynamic, "8080").unwrap());
+        assert_eq!(
+            p.validate(),
+            Err(ProfileError::DuplicateForward("127.0.0.1:8080".into()))
+        );
+        p.forwards.pop();
+        // Hand-edited files are checked too.
+        p.forwards.push(Forward::Local {
+            bind_address: "*".into(),
+            bind_port: 0,
+            host: "db".into(),
+            port: 1,
+        });
+        assert_eq!(
+            p.validate().unwrap_err().to_string(),
+            "port forward local *:0:db:1: the port must be between 1 and 65535"
+        );
+        p.forwards = vec![Forward::parse(Dynamic, "1080").unwrap(); MAX_FORWARDS + 1];
+        assert_eq!(p.validate(), Err(ProfileError::TooManyForwards));
     }
 
     #[test]

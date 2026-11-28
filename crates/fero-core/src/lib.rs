@@ -17,6 +17,7 @@
 pub mod error;
 pub mod hostkeys;
 pub mod sanitize;
+pub mod ssh;
 pub mod traits;
 
 pub use error::{Error, Result};

@@ -6,6 +6,7 @@
 //! - [`config`]: saved session profiles (serde model)
 //! - [`ssh`]: connections, host key verification, authentication, channels
 //! - [`hostkeys`]: `known_hosts` parsing and strict verification
+//! - [`sftp`]: file browsing and transfers with progress and resume
 //! - [`term`]: VT parsing and screen grid (`alacritty_terminal`)
 //! - [`traits`]: storage, secrets, network connector and agent abstractions
 //! - [`sanitize`]: cleaning untrusted strings from the server
@@ -19,11 +20,12 @@ pub mod config;
 pub mod error;
 pub mod hostkeys;
 pub mod sanitize;
+pub mod sftp;
 pub mod ssh;
 pub mod term;
 pub mod traits;
 
-pub use error::{Error, Result};
+pub use error::{Error, Result, SftpErrorKind};
 
 /// Version of `fero-core`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

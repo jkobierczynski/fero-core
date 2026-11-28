@@ -71,6 +71,19 @@ pub enum Error {
     #[error("authentication cancelled")]
     AuthCancelled,
 
+    /// An SFTP request failed. `message` is sanitised server text.
+    #[error("SFTP: {message}")]
+    Sftp {
+        /// What kind of failure.
+        kind: SftpErrorKind,
+        /// Details.
+        message: String,
+    },
+
+    /// The operation was cancelled by the caller (for example a transfer).
+    #[error("cancelled")]
+    Cancelled,
+
     /// The number of keyboard-interactive answers did not match the prompts.
     #[error("expected {expected} keyboard-interactive answers, got {got}")]
     WrongAnswerCount {
@@ -79,6 +92,22 @@ pub enum Error {
         /// Number of answers given.
         got: usize,
     },
+}
+
+/// Kinds of SFTP failure, for messages and decisions in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SftpErrorKind {
+    /// No such file or directory.
+    NotFound,
+    /// The server refused access.
+    PermissionDenied,
+    /// The server does not support the operation.
+    Unsupported,
+    /// The connection or SFTP channel was lost, or the server timed out.
+    ConnectionLost,
+    /// Any other failure.
+    Failure,
 }
 
 /// Convenience result type.

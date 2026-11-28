@@ -254,6 +254,46 @@ pub trait KbdInteractivePrompter: Send + Sync {
     ) -> BoxFuture<'a, Option<Vec<Zeroizing<String>>>>;
 }
 
+/// What can be learned about a private key file without its passphrase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyInfo {
+    /// The key needs a passphrase.
+    pub encrypted: bool,
+    /// SHA-256 fingerprint of the public key, if the format stores it
+    /// unencrypted (OpenSSH keys do; encrypted PKCS#8 and PEM keys don't).
+    pub fingerprint: Option<String>,
+    /// Key algorithm, if known (for example `ssh-ed25519`).
+    pub algorithm: Option<String>,
+}
+
+/// Inspect a private key without decrypting it.
+///
+/// # Errors
+/// If the data is not a private key in a supported format.
+pub fn inspect_private_key(data: &str) -> Result<KeyInfo> {
+    if let Ok(key) = PrivateKey::from_openssh(data) {
+        return Ok(KeyInfo {
+            encrypted: key.is_encrypted(),
+            fingerprint: Some(key.public_key().fingerprint(HashAlg::Sha256).to_string()),
+            algorithm: Some(key.algorithm().to_string()),
+        });
+    }
+    match russh::keys::decode_secret_key(data, None) {
+        Ok(key) => Ok(KeyInfo {
+            encrypted: false,
+            fingerprint: Some(key.public_key().fingerprint(HashAlg::Sha256).to_string()),
+            algorithm: Some(key.algorithm().to_string()),
+        }),
+        Err(russh::keys::Error::KeyIsEncrypted) => Ok(KeyInfo {
+            encrypted: true,
+            fingerprint: None,
+            algorithm: None,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Decode a private key (OpenSSH, PKCS#8 or PuTTY format).
 pub fn decode_private_key(
     data: &str,

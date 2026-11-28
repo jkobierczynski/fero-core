@@ -223,6 +223,66 @@ fn wrong_key_is_refused() {
     });
 }
 
+#[test]
+fn encrypted_key_is_inspected_then_used_with_its_passphrase() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    // An encrypted copy of the authorised key (test-only passphrase).
+    let enc = sshd.dir.0.join("user_enc");
+    std::fs::copy(&sshd.user_key_path, &enc).unwrap();
+    let keygen = support::tool(&sshd.sshd, "ssh-keygen");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&keygen)
+            .args(args)
+            .arg(&enc)
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ssh-keygen {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["-q", "-p", "-P", "", "-N", "test passphrase", "-f"]);
+    let expected_fp = run(&["-l", "-f"])
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+
+    let text = support::read(&enc);
+    let info = fero_core::ssh::inspect_private_key(&text).unwrap();
+    assert!(info.encrypted);
+    assert_eq!(info.fingerprint.as_deref(), Some(expected_fp.as_str()));
+    assert_eq!(info.algorithm.as_deref(), Some("ssh-ed25519"));
+    let plain = fero_core::ssh::inspect_private_key(&support::read(&sshd.user_key_path)).unwrap();
+    assert!(!plain.encrypted);
+    assert_eq!(plain.fingerprint, info.fingerprint);
+    assert!(fero_core::ssh::inspect_private_key("not a key").is_err());
+
+    let wrong = zeroize::Zeroizing::new("wrong".to_owned());
+    assert!(fero_core::ssh::decode_private_key(&text, None).is_err());
+    assert!(fero_core::ssh::decode_private_key(&text, Some(&wrong)).is_err());
+    let right = zeroize::Zeroizing::new("test passphrase".to_owned());
+    let key = fero_core::ssh::decode_private_key(&text, Some(&right)).unwrap();
+    block_on(async {
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(Arc::new(key))
+                .await
+                .unwrap()
+                .is_success()
+        );
+    });
+}
+
 /// Read channel output into `term` until `pred(screen)` holds.
 async fn read_until(
     ch: &mut fero_core::ssh::Channel,

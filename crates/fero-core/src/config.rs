@@ -107,6 +107,10 @@ pub struct Profile {
     /// shell exits or the server ends the session). On by default.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub auto_reconnect: bool,
+    /// Keep a log of the session's terminal output from the moment it
+    /// connects. Where and how is up to the application. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_session: bool,
 }
 
 fn yes() -> bool {
@@ -209,6 +213,7 @@ impl Profile {
             jump: Vec::new(),
             forwards: Vec::new(),
             auto_reconnect: true,
+            log_session: false,
         }
     }
 
@@ -515,6 +520,12 @@ mod tests {
         assert_eq!(m.auth, AuthPreference::Agent);
         assert!(!m.allow_rsa_sha2);
         assert!(m.auto_reconnect);
+        assert!(!m.log_session);
+        let mut logged = m.clone();
+        logged.log_session = true;
+        let text = toml::to_string(&logged).unwrap();
+        assert!(text.contains("log_session = true"), "{text}");
+        assert!(!toml::to_string(m).unwrap().contains("log_session"));
         assert_eq!(minimal.version, 1);
         let mut off = m.clone();
         off.auto_reconnect = false;

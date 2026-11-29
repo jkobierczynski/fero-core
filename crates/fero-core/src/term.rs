@@ -283,6 +283,52 @@ impl Terminal {
             .collect()
     }
 
+    /// Everything the terminal holds, scrollback first, as text: one
+    /// entry per logical line (rows the terminal wrapped are joined),
+    /// trailing spaces and trailing empty lines removed. Wide characters
+    /// appear once; combining characters are kept. On the alternate
+    /// screen (full-screen programs) this is that screen only, as there
+    /// is no scrollback there.
+    #[must_use]
+    pub fn all_text_lines(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let history = i32::try_from(grid.history_size()).unwrap_or(i32::MAX);
+        let rows = i32::try_from(grid.screen_lines()).unwrap_or(i32::MAX);
+        let mut out: Vec<String> = Vec::new();
+        let mut joining = false;
+        for l in -history..rows {
+            let cells = &grid[Line(l)];
+            let mut s = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &cells[Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                s.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    s.extend(extra.iter());
+                }
+            }
+            let wraps = cols > 0 && cells[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if !wraps {
+                s.truncate(s.trim_end().len());
+            }
+            match out.last_mut() {
+                Some(last) if joining => last.push_str(&s),
+                _ => out.push(s),
+            }
+            joining = wraps;
+        }
+        while out.last().is_some_and(String::is_empty) {
+            out.pop();
+        }
+        out
+    }
+
     /// The visible lines joined with `\n`, trailing empty lines removed.
     #[must_use]
     pub fn screen_text(&self) -> String {
@@ -314,6 +360,19 @@ mod tests {
 
     fn term(cols: u16, rows: u16) -> Terminal {
         Terminal::new(cols, rows, TerminalSettings::default())
+    }
+
+    #[test]
+    fn all_text_lines_has_the_scrollback_and_joins_wrapped_rows() {
+        let mut t = term(10, 3);
+        t.advance(b"one\r\ntwo\r\nthree\r\n0123456789abcdef\r\nlast");
+        assert_eq!(
+            t.all_text_lines(),
+            ["one", "two", "three", "0123456789abcdef", "last"]
+        );
+        // The view scrolled back does not change it.
+        t.scroll(2);
+        assert_eq!(t.all_text_lines().len(), 5);
     }
 
     #[test]

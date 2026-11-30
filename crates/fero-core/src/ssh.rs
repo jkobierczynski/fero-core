@@ -693,12 +693,7 @@ impl client::Handler for Handler {
                 expected: recorded.iter().map(fingerprint).collect(),
             }),
             HostKeyStatus::Unknown => {
-                let info = UnknownHostKey {
-                    host: self.host.clone(),
-                    port: self.port,
-                    algorithm: alg.to_string(),
-                    fingerprint: fp.clone(),
-                };
+                let info = UnknownHostKey::new(&self.host, self.port, key);
                 if self.policy.confirm_unknown(&info).await {
                     self.known_hosts.add(&self.host, self.port, key)?;
                     Ok(true)

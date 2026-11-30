@@ -504,6 +504,7 @@ impl KnownHostsStore {
 
 /// Details of an unknown host key, shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnknownHostKey {
     /// Host as given by the caller.
     pub host: String,
@@ -513,6 +514,22 @@ pub struct UnknownHostKey {
     pub algorithm: String,
     /// SHA-256 fingerprint (`SHA256:…`).
     pub fingerprint: String,
+    /// The key itself (for an SSHFP check, say).
+    pub key: PublicKey,
+}
+
+impl UnknownHostKey {
+    /// The details of `key`, presented by `host` on `port`.
+    #[must_use]
+    pub fn new(host: &str, port: u16, key: &PublicKey) -> Self {
+        Self {
+            host: host.to_owned(),
+            port,
+            algorithm: key.algorithm().as_str().to_owned(),
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            key: key.clone(),
+        }
+    }
 }
 
 /// Decides about host keys that are not recorded yet.

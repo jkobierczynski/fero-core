@@ -158,6 +158,14 @@ pub struct SshdOptions {
     pub host_key: &'static str,
     pub user_key: &'static str,
     pub extra_config: &'static str,
+    /// Give the server a host certificate from a new CA ([`Sshd::ca_pub`]).
+    pub host_cert: Option<HostCert>,
+}
+
+/// A host certificate's principals (`-n`) and validity (`-V`).
+pub struct HostCert {
+    pub principals: &'static str,
+    pub validity: &'static str,
 }
 
 impl Default for SshdOptions {
@@ -166,6 +174,7 @@ impl Default for SshdOptions {
             host_key: "ed25519",
             user_key: "ed25519",
             extra_config: "",
+            host_cert: None,
         }
     }
 }
@@ -180,6 +189,8 @@ pub struct Sshd {
     pub host_pub: String,
     /// Path of the user's private key (in `authorized_keys`).
     pub user_key_path: PathBuf,
+    /// The CA that signed the host certificate (`type base64 comment`).
+    pub ca_pub: Option<String>,
     log: PathBuf,
     pub dir: TempDir,
 }
@@ -201,6 +212,33 @@ impl Sshd {
         std::fs::copy(d.join("user.pub"), d.join("authorized_keys")).unwrap();
 
         let host_pub = read(&d.join("host.pub")).trim().to_owned();
+        let (ca_pub, cert_line) = match &opts.host_cert {
+            None => (None, String::new()),
+            Some(c) => {
+                let ca = keygen(&sshd, d, "ca", "ed25519");
+                let out = Command::new(tool(&sshd, "ssh-keygen"))
+                    .args(["-q", "-s"])
+                    .arg(&ca)
+                    .args([
+                        "-I",
+                        "test-host",
+                        "-h",
+                        "-n",
+                        c.principals,
+                        "-V",
+                        c.validity,
+                    ])
+                    .arg(d.join("host.pub"))
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("run ssh-keygen");
+                assert!(out.status.success(), "ssh-keygen -s failed: {out:?}");
+                (
+                    Some(read(&d.join("ca.pub")).trim().to_owned()),
+                    format!("HostCertificate {}\n", cfg_path(&d.join("host-cert.pub"))),
+                )
+            }
+        };
         let user = current_user();
         // Picking a free port and binding it in sshd is racy when tests run
         // in parallel, so retry with a new port if this sshd does not come up.
@@ -225,6 +263,7 @@ impl Sshd {
                      LogLevel VERBOSE\n\
                      Subsystem sftp internal-sftp\n\
                      {pam}\
+                     {cert_line}\
                      {extra}\n",
                     host = cfg_path(&host),
                     ak = cfg_path(&d.join("authorized_keys")),
@@ -252,6 +291,7 @@ impl Sshd {
                 user: user.clone(),
                 host_pub: host_pub.clone(),
                 user_key_path: user_key_path.clone(),
+                ca_pub: ca_pub.clone(),
                 log,
                 dir,
             };

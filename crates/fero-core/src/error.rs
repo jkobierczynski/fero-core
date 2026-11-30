@@ -63,6 +63,16 @@ pub enum Error {
     #[error("host certificates are not supported")]
     HostCertificateUnsupported,
 
+    /// The server presented a host certificate that is not accepted. The
+    /// connection is blocked.
+    #[error("the host certificate of {host} {reason}")]
+    HostCertificateRejected {
+        /// `host` or `[host]:port`.
+        host: String,
+        /// What is wrong with it, as a sentence part ("has expired").
+        reason: String,
+    },
+
     /// An algorithm that the current policy forbids was offered or required.
     #[error("algorithm not allowed by policy: {0}")]
     AlgorithmNotAllowed(String),

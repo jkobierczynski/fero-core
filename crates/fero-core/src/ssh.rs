@@ -408,6 +408,20 @@ struct Shared {
     agent_forward: Option<tokio::sync::mpsc::Sender<BoxedAgentStream>>,
     /// Where the server's X11 channels go; `None`: they are refused.
     x11_forward: Option<tokio::sync::mpsc::Sender<X11Connection>>,
+    /// The host proved itself with a certificate.
+    host_certificate: Option<HostCertificateInfo>,
+}
+
+/// The host certificate a connection was accepted with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostCertificateInfo {
+    /// SHA-256 fingerprint of the CA key.
+    pub ca_fingerprint: String,
+    /// The certificate's key ID (sanitised).
+    pub key_id: String,
+    /// Valid until (seconds since 1970; `u64::MAX`: forever).
+    pub valid_before: u64,
 }
 
 /// What to ask for on a new session channel, before its shell or command
@@ -596,8 +610,35 @@ impl client::Handler for Handler {
     ) -> Result<bool> {
         let key = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
-            PublicKeyOrCertificate::Certificate(_) => {
-                return Err(Error::HostCertificateUnsupported);
+            PublicKeyOrCertificate::Certificate(cert) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                return match self.known_hosts.load()?.check_certificate(
+                    &self.host,
+                    self.port,
+                    cert,
+                    now,
+                    self.algorithms.allow_rsa_sha2,
+                ) {
+                    Ok(()) => {
+                        if let Ok(mut s) = self.shared.lock() {
+                            s.host_certificate = Some(HostCertificateInfo {
+                                ca_fingerprint: cert
+                                    .signature_key()
+                                    .fingerprint(HashAlg::Sha256)
+                                    .to_string(),
+                                key_id: crate::sanitize::single_line(cert.key_id()),
+                                valid_before: cert.valid_before(),
+                            });
+                        }
+                        Ok(true)
+                    }
+                    Err(reason) => Err(Error::HostCertificateRejected {
+                        host: host_name(&self.host, self.port),
+                        reason,
+                    }),
+                };
             }
         };
         let name = host_name(&self.host, self.port);
@@ -921,12 +962,16 @@ impl Session {
         policy: Arc<dyn HostKeyPolicy>,
         via: Option<Arc<Session>>,
     ) -> Result<Self> {
-        let known = known_hosts
-            .load()?
-            .known_algorithms(&options.host, options.port);
+        let db = known_hosts.load()?;
+        let known = db.known_algorithms(&options.host, options.port);
+        let mut preferred = options.algorithms.preferred(&known);
+        if db.has_authority(&options.host, options.port) {
+            // Host certificates of the allowed key types, before plain keys.
+            preferred.host_key_certificates = preferred.key.clone();
+        }
         let config = client::Config {
             client_id: SshId::Standard(Cow::Borrowed(CLIENT_ID)),
-            preferred: options.algorithms.preferred(&known),
+            preferred,
             keepalive_interval: options.keepalive_interval,
             keepalive_max: options.keepalive_max.max(1),
             nodelay: true,
@@ -1088,6 +1133,15 @@ impl Session {
     #[must_use]
     pub fn banner(&self) -> Option<String> {
         self.shared.lock().ok().and_then(|s| s.banner.clone())
+    }
+
+    /// The host certificate the server was accepted with, if it showed one.
+    #[must_use]
+    pub fn host_certificate(&self) -> Option<HostCertificateInfo> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.host_certificate.clone())
     }
 
     /// Algorithms negotiated in the latest key exchange.

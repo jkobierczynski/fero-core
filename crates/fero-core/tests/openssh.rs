@@ -15,7 +15,7 @@ use fero_core::ssh::{
 };
 use fero_core::term::{Terminal, TerminalSettings};
 use fero_core::traits::{MemoryStorage, Storage, StorageKey};
-use support::{CountingPolicy, Sshd, SshdOptions, TcpConnector, block_on};
+use support::{CountingPolicy, HostCert, Sshd, SshdOptions, TcpConnector, block_on};
 
 fn known_hosts_text(s: &MemoryStorage) -> String {
     String::from_utf8(s.read(&StorageKey::KnownHosts).unwrap().unwrap_or_default()).unwrap()
@@ -790,4 +790,107 @@ async fn collect(mut ch: fero_core::ssh::Channel) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn cert_sshd(principals: &'static str, validity: &'static str) -> Option<Sshd> {
+    Sshd::start(SshdOptions {
+        host_cert: Some(HostCert {
+            principals,
+            validity,
+        }),
+        ..SshdOptions::default()
+    })
+}
+
+/// Connect with `known_hosts` as the database; returns the result, how
+/// often the user was asked, and the database afterwards.
+async fn connect_with(sshd: &Sshd, known_hosts: String) -> (Result<Session, Error>, usize, String) {
+    let storage = Arc::new(MemoryStorage::new());
+    storage
+        .write(&StorageKey::KnownHosts, known_hosts.as_bytes())
+        .unwrap();
+    let policy = Arc::new(CountingPolicy::new(true));
+    let r = Session::connect(
+        &sshd.options(),
+        &TcpConnector,
+        KnownHostsStore::new(storage.clone()).hash_new_entries(false),
+        policy.clone(),
+    )
+    .await;
+    (r, policy.asked(), known_hosts_text(&storage))
+}
+
+#[test]
+fn host_certificates_from_a_trusted_ca_are_accepted_without_asking() {
+    let Some(sshd) = cert_sshd("127.0.0.1,host.example", "-5m:+1h") else {
+        return;
+    };
+    let ca = sshd.ca_pub.clone().unwrap();
+    let port = sshd.port;
+    block_on(async {
+        // Trusted for this host: accepted, nothing asked or recorded.
+        let lines = format!("@cert-authority [127.0.0.1]:{port},*.example {ca}\n");
+        let (r, asked, after) = connect_with(&sshd, lines.clone()).await;
+        let s = r.unwrap();
+        assert_eq!(asked, 0);
+        assert_eq!(after, lines);
+        let info = s.host_certificate().unwrap();
+        assert_eq!(info.key_id, "test-host");
+        assert!(info.ca_fingerprint.starts_with("SHA256:"));
+        s.disconnect().await.unwrap();
+
+        // A CA for other hosts only: no certificate is asked for, the plain
+        // key is unknown and the user is asked.
+        let (r, asked, _) = connect_with(&sshd, format!("@cert-authority *.example {ca}\n")).await;
+        assert!(r.unwrap().host_certificate().is_none());
+        assert_eq!(asked, 1);
+
+        // Another CA for this host: refused.
+        let other = sshd.host_pub.clone();
+        let (r, asked, _) = connect_with(
+            &sshd,
+            format!("@cert-authority [127.0.0.1]:{port} {other}\n"),
+        )
+        .await;
+        let e = r.err().unwrap();
+        assert!(
+            e.to_string().contains("that known_hosts does not trust"),
+            "{e}"
+        );
+        assert_eq!(asked, 0);
+
+        // The CA revoked: refused.
+        let (r, _, _) = connect_with(
+            &sshd,
+            format!("@cert-authority [127.0.0.1]:{port} {ca}\n@revoked * {ca}\n"),
+        )
+        .await;
+        assert!(r.err().unwrap().to_string().contains("revoked CA"));
+    });
+}
+
+#[test]
+fn host_certificates_for_other_names_or_times_are_refused() {
+    for (principals, validity, reason) in [
+        ("other.example", "-5m:+1h", "is not for 127.0.0.1"),
+        ("127.0.0.1", "-2d:-1d", "has expired"),
+        ("127.0.0.1", "+1d:+2d", "is not valid yet"),
+    ] {
+        let Some(sshd) = cert_sshd(principals, validity) else {
+            return;
+        };
+        let ca = sshd.ca_pub.clone().unwrap();
+        let port = sshd.port;
+        block_on(async {
+            let (r, asked, _) =
+                connect_with(&sshd, format!("@cert-authority [127.0.0.1]:{port} {ca}\n")).await;
+            let e = r.err().unwrap();
+            assert!(
+                matches!(e, Error::HostCertificateRejected { .. })
+                    && e.to_string().contains(reason),
+                "{principals} {validity}: {e}"
+            );
+            assert_eq!(asked, 0);
+        });
+    }
 }

@@ -111,7 +111,13 @@ fn browse_transfer_resume_and_cancel() {
         // Permissions: only the bits, the kind stays a file.
         sftp.set_permissions(&renamed, 0o100_640).await.unwrap();
         let st = sftp.stat(&renamed).await.unwrap();
-        assert_eq!(st.permissions.map(|p| p & 0o7777), Some(0o640));
+        // Windows' OpenSSH keeps only what NTFS can say: the owner's bits.
+        let bits = st.permissions.map(|p| p & 0o7777);
+        if cfg!(windows) {
+            assert_eq!(bits.map(|p| p & 0o700), Some(0o600), "{bits:?}");
+        } else {
+            assert_eq!(bits, Some(0o640));
+        }
         assert_eq!(st.kind, EntryKind::File);
         match sftp.stat(&path).await {
             Err(Error::Sftp {

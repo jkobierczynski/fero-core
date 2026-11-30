@@ -688,3 +688,16 @@ fn older_algorithms_in_the_config_turn_the_legacy_switch_on() {
         "Host old\n  Ciphers aes256-gcm@openssh.com\nHost *\n  Ciphers +aes128-ctr\n"
     ));
 }
+
+#[test]
+fn forward_x11_from_the_config() {
+    let p = |text: &str| {
+        profile_for(text, "h", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .forward_x11
+    };
+    assert!(p("Host h\n  ForwardX11 yes\n"));
+    assert!(!p("Host h\n  ForwardX11 no\nHost *\n  ForwardX11 yes\n"));
+    assert!(!p("Host h\n  User x\n"));
+}

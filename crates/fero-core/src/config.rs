@@ -135,6 +135,13 @@ pub struct Profile {
     /// what is answered on them is up to the application.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_agent: bool,
+    /// Forward X11 to the local display (`ForwardX11`): X programs started
+    /// on the server show here, and can see what other X programs here
+    /// show and type. Off by default. fero-core only accepts the server's
+    /// X11 channels when the application asks for them
+    /// ([`Session::accept_x11`](crate::ssh::Session::accept_x11)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_x11: bool,
 }
 
 fn yes() -> bool {
@@ -251,6 +258,7 @@ impl Profile {
             proxy_command: Vec::new(),
             forwards: Vec::new(),
             forward_agent: false,
+            forward_x11: false,
             auto_reconnect: true,
             log_session: false,
         }

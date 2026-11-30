@@ -64,6 +64,8 @@ pub struct HostConfig {
     pub proxy: Option<Proxy>,
     /// `ForwardAgent`.
     pub forward_agent: Option<bool>,
+    /// `ForwardX11`.
+    pub forward_x11: Option<bool>,
     /// Per `KexAlgorithms`, `Ciphers` and `MACs` (the first of each, as in
     /// OpenSSH): whether it names an algorithm only the legacy switch
     /// offers (with or without `+` or `^`).
@@ -704,6 +706,7 @@ fn apply(
                 cfg.identity_agent = args.into_iter().next();
             }
             "forwardagent" if cfg.forward_agent.is_none() => cfg.forward_agent = flag(&args),
+            "forwardx11" if cfg.forward_x11.is_none() => cfg.forward_x11 = flag(&args),
             "kexalgorithms" | "ciphers" | "macs" => {
                 let i = match keyword.as_str() {
                     "kexalgorithms" => 0,
@@ -1063,6 +1066,7 @@ pub fn profile_for(
         p.keepalive_secs = s;
     }
     p.forward_agent = cfg.forward_agent == Some(true);
+    p.forward_x11 = cfg.forward_x11 == Some(true);
     p.legacy_algorithms = cfg.legacy_algorithms.contains(&Some(true));
     let mut blocked = None;
     match &cfg.proxy {

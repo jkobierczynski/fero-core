@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use fero_core::Error;
 use fero_core::hostkeys::{KnownHostsStore, RejectUnknown};
-use fero_core::ssh::{AlgorithmPolicy, AuthMethod, AuthResult, ChannelEvent, PtyRequest, Session};
+use fero_core::ssh::{
+    AlgorithmPolicy, AuthMethod, AuthResult, ChannelEvent, ChannelOptions, PtyRequest, Session,
+};
 use fero_core::term::{Terminal, TerminalSettings};
 use fero_core::traits::{MemoryStorage, Storage, StorageKey};
 use support::{CountingPolicy, Sshd, SshdOptions, TcpConnector, block_on};
@@ -710,4 +712,82 @@ fn agent_forwarding_reaches_the_application_only_when_accepted() {
             .unwrap();
         read_until(&mut plain, &mut t2, |l| l.iter().any(|x| x == "SOCKEND")).await;
     });
+}
+
+/// An X program on the server that connects to `$DISPLAY`, sends a
+/// connection setup with `cookie`, and prints what came back.
+const X_CLIENT: &str = r#"python3 -c '
+import os, socket, struct, sys
+d = os.environ.get("DISPLAY", "")
+print("DISPLAY=" + d)
+n = int(d.rsplit(":", 1)[1].split(".")[0])
+s = socket.create_connection(("127.0.0.1", 6000 + n))
+name, data = b"MIT-MAGIC-COOKIE-1", bytes.fromhex(sys.argv[1])
+pad = lambda b: b + bytes(-len(b) % 4)
+s.sendall(b"l\0" + struct.pack("<HHHH", 11, 0, len(name), len(data)) + b"\0\0" + pad(name) + pad(data))
+print("GOT=" + s.recv(16).decode())
+' "#;
+
+#[test]
+fn x11_channels_reach_the_application_only_when_accepted() {
+    let Some(sshd) = Sshd::start(SshdOptions {
+        extra_config: "X11Forwarding yes\nX11UseLocalhost yes\nX11DisplayOffset 60\n",
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    let cookie = [0x5a_u8; 16];
+    let x11 = || {
+        ChannelOptions::default().with_x11(Some(fero_core::ssh::X11Request::mit_cookie(&cookie, 0)))
+    };
+    let command = format!("{X_CLIENT} {}", "5a".repeat(16));
+    block_on(async {
+        // Asked for but not accepted: the program's connection fails.
+        let s = sshd.connect_authenticated().await;
+        let out = s.open_session(Some(&command), None, &x11()).await.unwrap();
+        let out = collect(out).await;
+        assert!(out.contains("DISPLAY=localhost:6"), "{out}");
+        assert!(!out.contains("GOT="), "{out}");
+
+        // Accepted: the setup arrives as sent, with the cookie.
+        let s = sshd.connect_authenticated().await;
+        let mut displays = s.accept_x11();
+        let ch = s.open_session(Some(&command), None, &x11()).await.unwrap();
+        let served = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut c = displays.recv().await.unwrap();
+            let mut setup = [0u8; 48];
+            c.stream.read_exact(&mut setup).await.unwrap();
+            c.stream.write_all(b"hello-x").await.unwrap();
+            c.stream.flush().await.unwrap();
+            setup
+        });
+        let out = collect(ch).await;
+        assert!(out.contains("GOT=hello-x"), "{out}");
+        let setup = served.await.unwrap();
+        assert_eq!(&setup[12..30], b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(&setup[32..48], &cookie);
+
+        // Not asked for: no DISPLAY.
+        let ch = s
+            .open_session(
+                Some("echo DISPLAY=$DISPLAY."),
+                None,
+                &ChannelOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(collect(ch).await.contains("DISPLAY=."));
+    });
+}
+
+async fn collect(mut ch: fero_core::ssh::Channel) -> String {
+    let mut out = Vec::new();
+    while let Some(e) = ch.next_event().await {
+        match e {
+            ChannelEvent::Data(d) | ChannelEvent::ExtendedData { data: d, .. } => out.extend(d),
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

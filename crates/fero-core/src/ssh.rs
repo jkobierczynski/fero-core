@@ -406,7 +406,102 @@ struct Shared {
     end: Option<SessionEnd>,
     /// Where the server's agent channels go; `None`: they are refused.
     agent_forward: Option<tokio::sync::mpsc::Sender<BoxedAgentStream>>,
+    /// Where the server's X11 channels go; `None`: they are refused.
+    x11_forward: Option<tokio::sync::mpsc::Sender<X11Connection>>,
 }
+
+/// What to ask for on a new session channel, before its shell or command
+/// starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChannelOptions {
+    /// Ask the server to forward the agent (`auth-agent-req@openssh.com`).
+    pub forward_agent: bool,
+    /// Ask the server to forward X11 (`x11-req`).
+    pub x11: Option<X11Request>,
+}
+
+impl ChannelOptions {
+    /// Ask for agent forwarding.
+    #[must_use]
+    pub fn with_agent(mut self, forward_agent: bool) -> Self {
+        self.forward_agent = forward_agent;
+        self
+    }
+
+    /// Ask for X11 forwarding.
+    #[must_use]
+    pub fn with_x11(mut self, x11: Option<X11Request>) -> Self {
+        self.x11 = x11;
+        self
+    }
+}
+
+/// An `x11-req`: the authorisation the server hands X programs. Give the
+/// server a made-up cookie, not the real one, and check and swap it on each
+/// connection (OpenSSH does the same).
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct X11Request {
+    /// The authorisation protocol, normally `MIT-MAGIC-COOKIE-1`.
+    pub protocol: String,
+    /// The cookie, in hex.
+    pub cookie_hex: String,
+    /// The screen number.
+    pub screen: u32,
+}
+
+impl X11Request {
+    /// An `MIT-MAGIC-COOKIE-1` request with `cookie`.
+    #[must_use]
+    pub fn mit_cookie(cookie: &[u8], screen: u32) -> Self {
+        use std::fmt::Write as _;
+        let mut cookie_hex = String::with_capacity(cookie.len() * 2);
+        for b in cookie {
+            let _ = write!(cookie_hex, "{b:02x}");
+        }
+        Self {
+            protocol: "MIT-MAGIC-COOKIE-1".to_owned(),
+            cookie_hex,
+            screen,
+        }
+    }
+}
+
+impl std::fmt::Debug for X11Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Request")
+            .field("protocol", &self.protocol)
+            .field("screen", &self.screen)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A connection an X program on the server made to the forwarded display.
+/// It starts with the program's connection setup, which carries the cookie
+/// of the [`X11Request`]: check it before passing anything on.
+#[non_exhaustive]
+pub struct X11Connection {
+    /// Where the server says it came from (sanitised server text).
+    pub originator_address: String,
+    /// Its port.
+    pub originator_port: u32,
+    /// The connection.
+    pub stream: BoxedStream,
+}
+
+impl std::fmt::Debug for X11Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Connection")
+            .field("originator_address", &self.originator_address)
+            .field("originator_port", &self.originator_port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many of the server's X11 channels may wait for the application;
+/// more are refused.
+const X11_QUEUE: usize = 16;
 
 /// A channel the server opened to the forwarded agent
 /// (`auth-agent@openssh.com`): the agent protocol, as from a client.
@@ -654,6 +749,33 @@ impl client::Handler for Handler {
         };
         reply.accept().await;
         permit.send(Box::new(channel.into_stream()));
+        Ok(())
+    }
+
+    /// Refused unless the application accepts X11 channels (russh would
+    /// accept them by default).
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        let sender = self.shared.lock().ok().and_then(|s| s.x11_forward.clone());
+        let permit = sender.as_ref().and_then(|s| s.try_reserve().ok());
+        let Some(permit) = permit else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        permit.send(X11Connection {
+            originator_address: crate::sanitize::single_line(originator_address),
+            originator_port,
+            stream: Box::new(channel.into_stream()),
+        });
         Ok(())
     }
 }
@@ -1146,15 +1268,62 @@ impl Session {
     /// channels are refused until [`accept_agent_forwarding`](Self::accept_agent_forwarding)
     /// is called.
     pub async fn open_shell_with(&self, pty: &PtyRequest, forward_agent: bool) -> Result<Channel> {
+        self.open_session(
+            None,
+            Some(pty),
+            &ChannelOptions::default().with_agent(forward_agent),
+        )
+        .await
+    }
+
+    /// Open a session channel: ask for what `options` names, then a PTY if
+    /// given, then start `command`, or the user's shell without one.
+    /// Forwarding requests ask for no answer (as OpenSSH's agent request):
+    /// a server that does not forward just never opens such a channel. The
+    /// server's agent and X11 channels are refused until
+    /// [`accept_agent_forwarding`](Self::accept_agent_forwarding) and
+    /// [`accept_x11`](Self::accept_x11) are called.
+    pub async fn open_session(
+        &self,
+        command: Option<&str>,
+        pty: Option<&PtyRequest>,
+        options: &ChannelOptions,
+    ) -> Result<Channel> {
         let channel = self.handle.channel_open_session().await?;
-        if forward_agent {
-            // No answer is asked for: a server that does not forward
-            // agents just never opens a channel.
+        if options.forward_agent {
             channel.agent_forward(false).await?;
         }
-        pty.request(&channel).await?;
-        channel.request_shell(true).await?;
+        if let Some(x) = &options.x11 {
+            channel
+                .request_x11(
+                    false,
+                    false,
+                    x.protocol.as_str(),
+                    x.cookie_hex.as_str(),
+                    x.screen,
+                )
+                .await?;
+        }
+        if let Some(pty) = pty {
+            pty.request(&channel).await?;
+        }
+        match command {
+            Some(c) => channel.exec(true, c).await?,
+            None => channel.request_shell(true).await?,
+        }
         Ok(Channel::new(channel))
+    }
+
+    /// Accept the server's X11 channels from now on, as
+    /// [`accept_agent_forwarding`](Self::accept_agent_forwarding) does for
+    /// agent channels. Each [`X11Connection`] carries the cookie of the
+    /// [`X11Request`] in its first bytes: check it.
+    pub fn accept_x11(&self) -> tokio::sync::mpsc::Receiver<X11Connection> {
+        let (tx, rx) = tokio::sync::mpsc::channel(X11_QUEUE);
+        if let Ok(mut s) = self.shared.lock() {
+            s.x11_forward = Some(tx);
+        }
+        rx
     }
 
     /// Accept the server's agent channels from now on: each one comes out
@@ -1194,15 +1363,12 @@ impl Session {
         pty: Option<&PtyRequest>,
         forward_agent: bool,
     ) -> Result<Channel> {
-        let channel = self.handle.channel_open_session().await?;
-        if forward_agent {
-            channel.agent_forward(false).await?;
-        }
-        if let Some(pty) = pty {
-            pty.request(&channel).await?;
-        }
-        channel.exec(true, command).await?;
-        Ok(Channel::new(channel))
+        self.open_session(
+            Some(command),
+            pty,
+            &ChannelOptions::default().with_agent(forward_agent),
+        )
+        .await
     }
 
     /// Run `command` without a PTY and collect its output.

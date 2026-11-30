@@ -1115,7 +1115,21 @@ impl Session {
 
     /// Open a session channel and run `command`, optionally with a PTY.
     pub async fn open_exec(&self, command: &str, pty: Option<&PtyRequest>) -> Result<Channel> {
+        self.open_exec_with(command, pty, false).await
+    }
+
+    /// [`open_exec`](Self::open_exec), asking for agent forwarding as
+    /// [`open_shell_with`](Self::open_shell_with) does.
+    pub async fn open_exec_with(
+        &self,
+        command: &str,
+        pty: Option<&PtyRequest>,
+        forward_agent: bool,
+    ) -> Result<Channel> {
         let channel = self.handle.channel_open_session().await?;
+        if forward_agent {
+            channel.agent_forward(false).await?;
+        }
         if let Some(pty) = pty {
             pty.request(&channel).await?;
         }

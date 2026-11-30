@@ -104,6 +104,14 @@ impl AlgorithmPolicy {
         }
     }
 
+    /// Keys the user may log in with: the host key algorithms, and FIDO
+    /// security keys (`sk-ssh-ed25519@openssh.com`,
+    /// `sk-ecdsa-sha2-nistp256@openssh.com`), which only an agent can sign
+    /// with (the authenticator holds the private key).
+    fn allows_user_key(&self, alg: &Algorithm) -> bool {
+        matches!(alg, Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256) || self.allows_key(alg)
+    }
+
     /// Host key algorithms in preference order. Algorithms already recorded
     /// for the host come first, so the server presents a key we know.
     fn host_key_algorithms(&self, known: &[Algorithm]) -> Vec<Algorithm> {
@@ -1338,7 +1346,7 @@ impl Session {
                     None => Ok(Some(HashAlg::Sha512)),
                 }
             }
-            a if self.algorithms.allows_key(a) => Ok(None),
+            a if self.algorithms.allows_user_key(a) => Ok(None),
             a => Err(Error::AlgorithmNotAllowed(a.to_string())),
         }
     }

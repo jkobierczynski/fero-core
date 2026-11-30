@@ -1002,3 +1002,106 @@ fn update_host_keys_adds_proven_keys_and_drops_stale_ones() {
         assert_eq!(known_hosts_text(&storage), shared);
     });
 }
+
+/// A FIDO security key behind an agent, as `ssh-agent` with a YubiKey
+/// would be: the agent lists an `sk-ssh-ed25519@openssh.com` key and signs
+/// the way an authenticator does (over SHA-256("ssh:"), the flags, the
+/// counter and SHA-256 of the data). Played here by an Ed25519 key.
+#[cfg(unix)]
+#[test]
+fn security_keys_log_in_through_the_agent() {
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::ssh_key::public::{KeyData, SkEd25519};
+    use russh::keys::ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey, Signature};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    let ed = Ed25519Keypair::from_seed(&[7; 32]);
+    let sk = PublicKey::new(
+        KeyData::SkEd25519(SkEd25519::new(ed.public, "ssh:")),
+        "a security key",
+    );
+    let authorized = sshd.dir.0.join("authorized_keys");
+    let mut lines = std::fs::read_to_string(&authorized).unwrap();
+    lines.push_str(&format!("{}\n", sk.to_openssh().unwrap()));
+    std::fs::write(&authorized, lines).unwrap();
+    let blob = sk.to_bytes().unwrap();
+
+    let sock = sshd.dir.0.join("sk-agent.sock");
+    block_on(async move {
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let serve_blob = blob.clone();
+        let device = PrivateKey::from(ed);
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut counter = 0u32;
+            loop {
+                let mut len = [0u8; 4];
+                if s.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut m = vec![0u8; u32::from_be_bytes(len) as usize];
+                s.read_exact(&mut m).await.unwrap();
+                let string = |out: &mut Vec<u8>, b: &[u8]| {
+                    out.extend((b.len() as u32).to_be_bytes());
+                    out.extend(b);
+                };
+                let mut reply = Vec::new();
+                match m[0] {
+                    11 => {
+                        reply.push(12);
+                        reply.extend(1u32.to_be_bytes());
+                        string(&mut reply, &serve_blob);
+                        string(&mut reply, b"sk");
+                    }
+                    13 => {
+                        let n = u32::from_be_bytes(m[1..5].try_into().unwrap()) as usize;
+                        assert_eq!(&m[5..5 + n], serve_blob.as_slice());
+                        let dl = u32::from_be_bytes(m[5 + n..9 + n].try_into().unwrap()) as usize;
+                        let data = &m[9 + n..9 + n + dl];
+                        counter += 1;
+                        // What the authenticator signs.
+                        let mut signed = HashAlg::Sha256.digest(b"ssh:");
+                        signed.push(0x01); // user present
+                        signed.extend(counter.to_be_bytes());
+                        signed.extend(HashAlg::Sha256.digest(data));
+                        let sig: Signature = russh::keys::signature::Signer::sign(&device, &signed);
+                        let mut raw = sig.as_bytes().to_vec();
+                        raw.push(0x01);
+                        raw.extend(counter.to_be_bytes());
+                        let sig = Signature::new(Algorithm::SkEd25519, raw).unwrap();
+                        // As OpenSSH's agent does: algorithm, signature, flags, counter.
+                        let mut body = Vec::new();
+                        string(&mut body, b"sk-ssh-ed25519@openssh.com");
+                        string(&mut body, &sig.as_bytes()[..64]);
+                        body.push(0x01);
+                        body.extend(counter.to_be_bytes());
+                        reply.push(14);
+                        string(&mut reply, &body);
+                    }
+                    _ => reply.push(5),
+                }
+                let mut out = (reply.len() as u32).to_be_bytes().to_vec();
+                out.extend(reply);
+                s.write_all(&out).await.unwrap();
+            }
+        });
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        let r = s.authenticate_agent(&UnixAgent(sock)).await.unwrap();
+        assert!(r.is_success(), "{r:?}\n{}", sshd.log());
+        let out = s.exec("echo via-security-key").await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            "via-security-key"
+        );
+    });
+}

@@ -723,6 +723,8 @@ const X_CLIENT: &str = r#"python3 -c '
 import os, socket, struct, sys
 d = os.environ.get("DISPLAY", "")
 print("DISPLAY=" + d)
+if not d:
+    sys.exit(0)
 n = int(d.rsplit(":", 1)[1].split(".")[0])
 s = socket.create_connection(("127.0.0.1", 6000 + n))
 name, data = b"MIT-MAGIC-COOKIE-1", bytes.fromhex(sys.argv[1])
@@ -749,8 +751,16 @@ fn x11_channels_reach_the_application_only_when_accepted() {
         let s = sshd.connect_authenticated().await;
         let out = s.open_session(Some(&command), None, &x11()).await.unwrap();
         let out = collect(out).await;
+        // An sshd that cannot forward X11 sets no DISPLAY: Windows'
+        // OpenSSH has no X11, macOS's has no xauth to set the cookie with.
+        if out.lines().any(|l| l == "DISPLAY=") {
+            eprintln!("skipped: this sshd does not forward X11 (no DISPLAY)");
+            return;
+        }
         assert!(out.contains("DISPLAY=localhost:6"), "{out}");
-        assert!(!out.contains("GOT="), "{out}");
+        // At a line's start: a traceback quotes the program's source,
+        // which holds the text too.
+        assert!(!out.lines().any(|l| l.starts_with("GOT=")), "{out}");
 
         // Accepted: the setup arrives as sent, with the cookie.
         let s = sshd.connect_authenticated().await;

@@ -39,6 +39,9 @@ fn exec_with_key_collects_output_and_status() {
             "{n:?}"
         );
         assert_eq!(n.host_key, "ssh-ed25519");
+        let key = s.host_key().expect("the accepted host key");
+        let wanted = russh::keys::PublicKey::from_openssh(&sshd.host_pub).unwrap();
+        assert_eq!(key.key_data(), wanted.key_data());
         assert!(
             [
                 "chacha20-poly1305@openssh.com",
@@ -836,6 +839,7 @@ fn host_certificates_from_a_trusted_ca_are_accepted_without_asking() {
         assert_eq!(after, lines);
         let info = s.host_certificate().unwrap();
         assert_eq!(info.key_id, "test-host");
+        assert!(s.host_key().is_none(), "a certificate, not a plain key");
         assert!(info.ca_fingerprint.starts_with("SHA256:"));
         s.disconnect().await.unwrap();
 

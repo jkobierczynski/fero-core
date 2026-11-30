@@ -433,6 +433,20 @@ pub struct HostKeyUpdate {
     pub removed: Vec<PublicKey>,
 }
 
+impl HostKeyUpdate {
+    /// An update for `host` on `port` (an application that checked one
+    /// passed on by another process, say).
+    #[must_use]
+    pub fn new(host: &str, port: u16, added: Vec<PublicKey>, removed: Vec<PublicKey>) -> Self {
+        Self {
+            host: host.to_owned(),
+            port,
+            added,
+            removed,
+        }
+    }
+}
+
 /// Most host keys of a server considered at once.
 const MAX_ANNOUNCED: usize = 16;
 

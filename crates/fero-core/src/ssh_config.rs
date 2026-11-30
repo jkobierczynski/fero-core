@@ -64,6 +64,10 @@ pub struct HostConfig {
     pub proxy: Option<Proxy>,
     /// `ForwardAgent`.
     pub forward_agent: Option<bool>,
+    /// Per `KexAlgorithms`, `Ciphers` and `MACs` (the first of each, as in
+    /// OpenSSH): whether it names an algorithm only the legacy switch
+    /// offers (with or without `+` or `^`).
+    pub legacy_algorithms: [Option<bool>; 3],
     /// `CertificateFile`, as written.
     pub certificate_files: Vec<String>,
     /// `IdentitiesOnly`.
@@ -700,6 +704,23 @@ fn apply(
                 cfg.identity_agent = args.into_iter().next();
             }
             "forwardagent" if cfg.forward_agent.is_none() => cfg.forward_agent = flag(&args),
+            "kexalgorithms" | "ciphers" | "macs" => {
+                let i = match keyword.as_str() {
+                    "kexalgorithms" => 0,
+                    "ciphers" => 1,
+                    _ => 2,
+                };
+                if cfg.legacy_algorithms[i].is_none() {
+                    // `-list` only removes.
+                    cfg.legacy_algorithms[i] = args.first().map(|list| {
+                        !list.starts_with('-')
+                            && list
+                                .trim_start_matches(['+', '^'])
+                                .split(',')
+                                .any(crate::ssh::is_legacy)
+                    });
+                }
+            }
             "tag" if cfg.tag.is_none() => cfg.tag = args.into_iter().next(),
             "localforward" | "remoteforward" | "dynamicforward" => {
                 let kind = match keyword.as_str() {
@@ -1042,6 +1063,7 @@ pub fn profile_for(
         p.keepalive_secs = s;
     }
     p.forward_agent = cfg.forward_agent == Some(true);
+    p.legacy_algorithms = cfg.legacy_algorithms.contains(&Some(true));
     let mut blocked = None;
     match &cfg.proxy {
         Some(Proxy::Jump(hops)) => {

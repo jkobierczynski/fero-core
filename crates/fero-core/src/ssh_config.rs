@@ -150,9 +150,86 @@ pub enum Proxy {
     /// `ProxyJump`: through these `[user@]host[:port]` (or aliases), in
     /// turn, as written.
     Jump(Vec<String>),
-    /// `ProxyCommand`, split into the program and its arguments, tokens
-    /// not filled in. fero-core runs no programs; see [`profile_for`].
+    /// `ProxyCommand`, split into the program and its arguments as `sh`
+    /// would split it (quotes and backslashes), tokens not filled in.
+    /// fero-core runs no programs; see [`profile_for`].
     Command(Vec<String>),
+    /// `ProxyCommand` that needs a shell to run (a pipe, `;`, `&`,
+    /// redirection, `$`, backquotes, a glob): the line as written.
+    Shell(String),
+}
+
+/// `line` split into words as `sh` would split it: whitespace separates,
+/// single quotes keep everything, double quotes keep all but `\"`, `\\`
+/// (and `$` and backquotes, which are refused), and a backslash outside
+/// quotes keeps the next character. `None` if the line needs a shell for
+/// more than that, or a quote is not closed.
+#[must_use]
+pub fn shell_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\') => word.push(c),
+                            '$' | '`' => return None,
+                            c => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                        },
+                        '$' | '`' => return None,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | '~' | '#'
+            | '{' | '}' => {
+                // `#` only starts a comment at a word's start; `~` and
+                // braces only expand there, but are refused anywhere for
+                // simplicity. `%` tokens are fine.
+                if matches!(c, '#' | '~' | '{' | '}') && in_word {
+                    word.push(c);
+                } else {
+                    return None;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
 }
 
 /// What `Match` compares against besides the name typed.
@@ -656,7 +733,10 @@ fn apply(
                 cfg.proxy = match args.as_slice() {
                     [] => None,
                     [one] if one.eq_ignore_ascii_case("none") => Some(Proxy::Direct),
-                    argv => Some(Proxy::Command(argv.to_vec())),
+                    _ => Some(match shell_words(raw) {
+                        Some(argv) if !argv.is_empty() => Proxy::Command(argv),
+                        _ => Proxy::Shell(raw.clone()),
+                    }),
                 };
             }
             "sendenv" => {
@@ -870,10 +950,51 @@ pub struct SshConfigHost {
     pub profile: Profile,
     /// Why it cannot be connected as configured (`ProxyCommand`), if so.
     /// Connecting anyway would bypass the proxy, so applications should
-    /// refuse.
+    /// refuse, unless they run the profile's
+    /// [`proxy_command`](Profile::proxy_command) themselves.
     pub blocked: Option<String>,
     /// Keywords set for this host that the profile does not use.
     pub ignored: Vec<&'static str>,
+}
+
+/// A `ProxyCommand`'s program and arguments with OpenSSH's tokens filled
+/// into the arguments: `%h` the host name, `%p` the port, `%r` the remote
+/// user, `%n` the name as typed, `%%` a `%`; other tokens stay as written.
+/// The program itself is never filled in, so no host name can pick what
+/// runs. `None` for an empty command. fero-core runs nothing.
+#[must_use]
+pub fn expand_proxy_command(
+    argv: &[String],
+    host: &str,
+    port: u16,
+    user: &str,
+    alias: &str,
+) -> Option<(String, Vec<String>)> {
+    let (program, args) = argv.split_first()?;
+    let expand = |arg: &String| {
+        let mut out = String::with_capacity(arg.len());
+        let mut chars = arg.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('h') => out.push_str(host),
+                Some('p') => out.push_str(&port.to_string()),
+                Some('r') => out.push_str(user),
+                Some('n') => out.push_str(alias),
+                Some('%') => out.push('%'),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        }
+        out
+    };
+    (!program.is_empty()).then(|| (program.clone(), args.iter().map(expand).collect()))
 }
 
 /// The profile for `destination`: an alias, or `user@alias:port`, resolved
@@ -934,13 +1055,21 @@ pub fn profile_for(
         Some(Proxy::Command(argv)) => match crate::proxy::ProxyServer::from_command(argv) {
             Some(server) => p.proxy = Some(server),
             None => {
+                p.proxy_command.clone_from(argv);
                 blocked = Some(
-                    "ProxyCommand is not supported here, except the usual nc, ncat and \
-                     connect proxy forms; use ProxyJump"
+                    "ProxyCommand runs a program; only the usual nc, ncat and connect proxy \
+                     forms work without one"
                         .to_owned(),
                 );
             }
         },
+        Some(Proxy::Shell(_)) => {
+            blocked = Some(
+                "ProxyCommand needs a shell (a pipe, ;, &, redirection, $ or a pattern), \
+                 which is not run"
+                    .to_owned(),
+            );
+        }
         Some(Proxy::Direct) | None => {}
     }
     p.forwards = cfg

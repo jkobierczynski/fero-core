@@ -105,6 +105,13 @@ pub struct Profile {
     /// profile is used to reach that jump host. See [`crate::proxy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<crate::proxy::ProxyServer>,
+    /// A `ProxyCommand` from `~/.ssh/config` that fero-core could not read
+    /// as a proxy: the program and its arguments, tokens not filled in
+    /// (see [`crate::ssh_config::expand_proxy_command`]). Never saved:
+    /// only a host from the config has one, and fero-core runs nothing;
+    /// an application may run it after the user allows it.
+    #[serde(skip)]
+    pub proxy_command: Vec<String>,
     /// Port forwards started on connect. See [`Forward`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
@@ -228,6 +235,7 @@ impl Profile {
             tmux_session: String::new(),
             jump: Vec::new(),
             proxy: None,
+            proxy_command: Vec::new(),
             forwards: Vec::new(),
             auto_reconnect: true,
             log_session: false,
@@ -288,6 +296,9 @@ impl Profile {
             if !self.jump.is_empty() {
                 return Err(ProfileError::ProxyAndJump);
             }
+        }
+        if !self.proxy_command.is_empty() && (self.proxy.is_some() || !self.jump.is_empty()) {
+            return Err(ProfileError::ProxyAndJump);
         }
         for hop in &self.jump {
             if let JumpHost::Destination(d) = hop {
@@ -447,7 +458,11 @@ impl ProfileList {
         let mut out = Vec::new();
         let mut path = vec![target.id.clone()];
         self.expand_jumps(target, &mut out, &mut path)?;
-        if let Some(p) = out.iter().skip(1).find(|p| p.proxy.is_some()) {
+        if let Some(p) = out
+            .iter()
+            .skip(1)
+            .find(|p| p.proxy.is_some() || !p.proxy_command.is_empty())
+        {
             return Err(ProfileError::ProxyNotFirst(p.name.clone()));
         }
         let mut seen = std::collections::HashSet::new();

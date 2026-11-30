@@ -572,6 +572,58 @@ fn proxy_tool_commands_become_the_profiles_proxy() {
     let shell = profile_for(text, "shell", &NoIncludes, &CTX, None).unwrap();
     assert!(shell.blocked.is_some());
     assert_eq!(shell.profile.proxy, None);
+    // Its words, for an application that runs it.
+    assert_eq!(
+        shell.profile.proxy_command,
+        ["sh", "-c", "nc -X 5 -x p:1080 %h %p"]
+    );
+    assert!(socks.profile.proxy_command.is_empty());
+    // A line that needs a shell has no words to run.
+    let piped = "Host p\n    ProxyCommand ssh gw nc %h %p | tee log\n";
+    let p = profile_for(piped, "p", &NoIncludes, &CTX, None).unwrap();
+    assert!(p.blocked.unwrap().contains("shell"));
+    assert!(p.profile.proxy_command.is_empty());
+}
+
+#[test]
+fn shell_words_split_as_sh_does() {
+    let w = |s: &str| shell_words(s).map(|v| v.join("|"));
+    assert_eq!(
+        w(r#"a 'b c' "d \"e\"" f\ g h#i"#).unwrap(),
+        r#"a|b c|d "e"|f g|h#i"#
+    );
+    assert_eq!(
+        w(r#"tool "C:\Program Files\x" %h:%p"#).unwrap(),
+        r#"tool|C:\Program Files\x|%h:%p"#
+    );
+    assert_eq!(w("  ").unwrap(), "");
+    for bad in [
+        "a | b",
+        "a; b",
+        "a && b",
+        "a > f",
+        "echo $HOME",
+        "a `b`",
+        "\"$x\"",
+        "'open",
+        "a *",
+        "~/bin/x",
+        "a #c",
+    ] {
+        assert_eq!(shell_words(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn proxy_command_tokens_fill_the_arguments_only() {
+    let argv: Vec<String> = ["%h-tool", "-u", "%r", "%h:%p", "%n", "100%%", "%C", "x%"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let (program, args) = expand_proxy_command(&argv, "srv", 2222, "me", "alias").unwrap();
+    assert_eq!(program, "%h-tool");
+    assert_eq!(args, ["-u", "me", "srv:2222", "alias", "100%", "%C", "x%"]);
+    assert!(expand_proxy_command(&[], "h", 22, "u", "a").is_none());
 }
 
 #[test]

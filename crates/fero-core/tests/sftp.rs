@@ -108,6 +108,11 @@ fn browse_transfer_resume_and_cancel() {
         // Rename, errors, delete.
         let renamed = join(&base, "renamed.bin");
         sftp.rename(&path, &renamed).await.unwrap();
+        // Permissions: only the bits, the kind stays a file.
+        sftp.set_permissions(&renamed, 0o100_640).await.unwrap();
+        let st = sftp.stat(&renamed).await.unwrap();
+        assert_eq!(st.permissions.map(|p| p & 0o7777), Some(0o640));
+        assert_eq!(st.kind, EntryKind::File);
         match sftp.stat(&path).await {
             Err(Error::Sftp {
                 kind: SftpErrorKind::NotFound,

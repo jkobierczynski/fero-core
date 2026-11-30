@@ -23,6 +23,7 @@ pub mod config;
 pub mod error;
 pub mod forward;
 pub mod hostkeys;
+pub mod proxy;
 pub mod sanitize;
 pub mod sftp;
 pub mod ssh;

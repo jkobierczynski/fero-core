@@ -87,6 +87,11 @@ pub struct Profile {
     /// default; `ssh-rsa` with SHA-1 is never allowed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_rsa_sha2: bool,
+    /// Also offer older algorithms (ECDH over NIST curves, DH groups 14/16/18,
+    /// AES-CTR, plain HMAC-SHA2) for servers with nothing newer. Off by
+    /// default; still no SHA-1, CBC or DSA.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_algorithms: bool,
     /// Keepalive interval in seconds; 0 turns keepalives off.
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u32,
@@ -238,6 +243,7 @@ impl Profile {
             user: user.into(),
             auth: AuthPreference::Agent,
             allow_rsa_sha2: false,
+            legacy_algorithms: false,
             keepalive_secs: default_keepalive(),
             tmux_session: String::new(),
             jump: Vec::new(),
@@ -364,7 +370,11 @@ impl Profile {
     #[must_use]
     pub fn connect_options(&self) -> ConnectOptions {
         let mut o = ConnectOptions::new(self.host.trim(), self.port, self.user.trim())
-            .with_algorithms(AlgorithmPolicy::default().with_rsa_sha2(self.allow_rsa_sha2));
+            .with_algorithms(
+                AlgorithmPolicy::default()
+                    .with_rsa_sha2(self.allow_rsa_sha2)
+                    .with_legacy(self.legacy_algorithms),
+            );
         o.keepalive_interval =
             (self.keepalive_secs > 0).then(|| Duration::from_secs(u64::from(self.keepalive_secs)));
         o

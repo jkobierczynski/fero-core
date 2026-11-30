@@ -465,6 +465,42 @@ fn rsa_host_key_needs_opt_in() {
 }
 
 #[test]
+fn legacy_algorithms_reach_an_old_server_only_when_switched_on() {
+    // A server with nothing newer than ECDH-NIST, AES-CTR and plain HMAC.
+    let Some(sshd) = Sshd::start(SshdOptions {
+        extra_config: "KexAlgorithms ecdh-sha2-nistp256\nCiphers aes128-ctr\nMACs hmac-sha2-256\n",
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    block_on(async {
+        let r = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(Arc::new(MemoryStorage::new())),
+            Arc::new(CountingPolicy::new(true)),
+        )
+        .await;
+        assert!(r.is_err(), "connected with legacy algorithms off");
+
+        let s = Session::connect(
+            &sshd.options_with(AlgorithmPolicy::default().with_legacy(true)),
+            &TcpConnector,
+            KnownHostsStore::new(Arc::new(MemoryStorage::new())),
+            Arc::new(CountingPolicy::new(true)),
+        )
+        .await
+        .unwrap();
+        let n = s.negotiated().unwrap();
+        assert_eq!(
+            n.legacy(),
+            ["ecdh-sha2-nistp256", "aes128-ctr", "hmac-sha2-256"]
+        );
+        s.disconnect().await.unwrap();
+    });
+}
+
+#[test]
 fn rsa_user_key_needs_opt_in() {
     let Some(sshd) = Sshd::start(SshdOptions {
         user_key: "rsa",

@@ -43,13 +43,56 @@ const CLIENT_ID: &str = concat!("SSH-2.0-FeroCore_", env!("CARGO_PKG_VERSION"));
 pub struct AlgorithmPolicy {
     /// Allow RSA host keys and user keys with SHA-2 signatures.
     pub allow_rsa_sha2: bool,
+    /// Also offer the older algorithms of [`LEGACY_ALGORITHMS`], after the
+    /// modern ones: for switches and appliances that have nothing newer.
+    /// Still no SHA-1, CBC, DSA or `ssh-rsa`.
+    pub legacy: bool,
 }
+
+/// What [`AlgorithmPolicy::legacy`] adds: ECDH over the NIST curves,
+/// Diffie-Hellman groups 14 (SHA-256), 16 and 18, AES-CTR, and plain
+/// (encrypt-and-MAC) HMAC-SHA2.
+pub const LEGACY_ALGORITHMS: &[&str] = &[
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
+    "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512",
+    "diffie-hellman-group14-sha256",
+    "aes256-ctr",
+    "aes128-ctr",
+    "hmac-sha2-512",
+    "hmac-sha2-256",
+];
+
+/// Whether `name` (a key exchange, cipher or MAC) is one only the legacy
+/// switch offers.
+#[must_use]
+pub fn is_legacy(name: &str) -> bool {
+    LEGACY_ALGORITHMS.contains(&name)
+}
+
+const LEGACY_KEX: &[kex::Name] = &[
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_G16_SHA512,
+    kex::DH_G18_SHA512,
+    kex::DH_G14_SHA256,
+];
 
 impl AlgorithmPolicy {
     /// Enable or disable RSA with SHA-2 signatures.
     #[must_use]
     pub fn with_rsa_sha2(mut self, allow: bool) -> Self {
         self.allow_rsa_sha2 = allow;
+        self
+    }
+
+    /// Offer the older algorithms too (see [`AlgorithmPolicy::legacy`]).
+    #[must_use]
+    pub fn with_legacy(mut self, legacy: bool) -> Self {
+        self.legacy = legacy;
         self
     }
 
@@ -97,26 +140,35 @@ impl AlgorithmPolicy {
     }
 
     pub(crate) fn preferred(&self, known: &[Algorithm]) -> Preferred {
+        let mut kex = vec![
+            kex::MLKEM768X25519_SHA256,
+            kex::CURVE25519,
+            kex::CURVE25519_PRE_RFC_8731,
+        ];
+        let mut cipher = vec![
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_128_GCM,
+        ];
+        // Only used with non-AEAD ciphers: encrypt-then-MAC SHA-2 first.
+        let mut mac = vec![mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM];
+        if self.legacy {
+            kex.extend_from_slice(LEGACY_KEX);
+            cipher.extend([cipher::AES_256_CTR, cipher::AES_128_CTR]);
+            mac.extend([mac::HMAC_SHA512, mac::HMAC_SHA256]);
+        }
+        // Not algorithms, and last: signal RFC 8308 extensions and strict
+        // KEX (the Terrapin countermeasure).
+        kex.extend([
+            kex::EXTENSION_SUPPORT_AS_CLIENT,
+            kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        ]);
         Preferred {
-            kex: Cow::Owned(vec![
-                kex::MLKEM768X25519_SHA256,
-                kex::CURVE25519,
-                kex::CURVE25519_PRE_RFC_8731,
-                // Not algorithms: signal RFC 8308 extensions and strict KEX
-                // (the Terrapin countermeasure).
-                kex::EXTENSION_SUPPORT_AS_CLIENT,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-            ]),
+            kex: Cow::Owned(kex),
             host_key_certificates: Cow::Owned(Vec::new()),
             key: Cow::Owned(self.host_key_algorithms(known)),
-            cipher: Cow::Owned(vec![
-                cipher::CHACHA20_POLY1305,
-                cipher::AES_256_GCM,
-                cipher::AES_128_GCM,
-            ]),
-            // Only used with non-AEAD ciphers, which are not offered; kept
-            // to encrypt-then-MAC SHA-2 in case that ever changes.
-            mac: Cow::Owned(vec![mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM]),
+            cipher: Cow::Owned(cipher),
+            mac: Cow::Owned(mac),
             compression: Cow::Owned(vec![compression::NONE]),
         }
     }
@@ -325,6 +377,21 @@ pub struct Negotiated {
     pub host_key: String,
     /// Cipher, for example `chacha20-poly1305@openssh.com`.
     pub cipher: String,
+    /// MAC from client to server; `none` for AEAD ciphers, whose own tag
+    /// authenticates (russh reports their MAC so).
+    pub mac: String,
+}
+
+impl Negotiated {
+    /// The older algorithms in use, those only the legacy switch offers.
+    #[must_use]
+    pub fn legacy(&self) -> Vec<&str> {
+        [&self.kex, &self.cipher, &self.mac]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|n| is_legacy(n))
+            .collect()
+    }
 }
 
 /// Shared between the russh handler and the [`Session`].
@@ -491,6 +558,7 @@ impl client::Handler for Handler {
                 kex: names.kex.as_ref().to_owned(),
                 host_key: names.key.to_string(),
                 cipher: names.cipher.as_ref().to_owned(),
+                mac: names.client_mac.as_ref().to_owned(),
             });
         }
         Ok(())
@@ -1481,6 +1549,38 @@ mod tests {
         );
         assert!(!p.key.iter().any(|a| matches!(a, Algorithm::Rsa { .. })));
         assert_eq!(names(&p.compression), vec!["none"]);
+    }
+
+    #[test]
+    fn legacy_comes_after_the_modern_set_and_still_bans_the_broken() {
+        let p = AlgorithmPolicy::default().with_legacy(true).preferred(&[]);
+        let kex = names(&p.kex);
+        assert_eq!(kex[0], "mlkem768x25519-sha256");
+        let first_old = kex.iter().position(|k| k.starts_with("ecdh-sha2")).unwrap();
+        assert!(first_old > kex.iter().position(|k| *k == "curve25519-sha256").unwrap());
+        // The extension markers stay last.
+        assert_eq!(kex[kex.len() - 1], "kex-strict-c-v00@openssh.com");
+        let all: Vec<&str> = [names(&p.kex), names(&p.cipher), names(&p.mac)].concat();
+        for n in &all {
+            assert!(
+                !(n.contains("sha1") || n.contains("cbc") || n.contains("dss") || *n == "ssh-rsa"),
+                "{n}"
+            );
+        }
+        assert_eq!(names(&p.cipher)[0], "chacha20-poly1305@openssh.com");
+        assert!(names(&p.cipher).contains(&"aes128-ctr"));
+        for n in LEGACY_ALGORITHMS {
+            assert!(all.contains(n), "{n} offered");
+            assert!(is_legacy(n));
+        }
+        assert!(!is_legacy("curve25519-sha256") && !is_legacy("aes256-gcm@openssh.com"));
+        let n = Negotiated {
+            kex: "ecdh-sha2-nistp256".into(),
+            host_key: "ssh-ed25519".into(),
+            cipher: "aes128-ctr".into(),
+            mac: "hmac-sha2-256-etm@openssh.com".into(),
+        };
+        assert_eq!(n.legacy(), ["ecdh-sha2-nistp256", "aes128-ctr"]);
     }
 
     #[test]

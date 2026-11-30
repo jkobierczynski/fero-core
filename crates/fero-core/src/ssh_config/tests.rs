@@ -551,6 +551,30 @@ fn profiles_from_the_config() {
 }
 
 #[test]
+fn proxy_tool_commands_become_the_profiles_proxy() {
+    use crate::proxy::Kind;
+    let text = "Host socks\n    ProxyCommand /usr/bin/nc -X 5 -x proxy.corp:1081 %h %p\n\
+                Host web\n    ProxyCommand ncat --proxy me@proxy.corp --proxy-type http %h %p\n\
+                Host shell\n    ProxyCommand sh -c 'nc -X 5 -x p:1080 %h %p'\n";
+    let socks = profile_for(text, "socks", &NoIncludes, &CTX, None).unwrap();
+    assert_eq!(socks.blocked, None);
+    let proxy = socks.profile.proxy.unwrap();
+    assert_eq!(
+        (proxy.kind, proxy.host.as_str(), proxy.port),
+        (Kind::Socks5, "proxy.corp", 1081)
+    );
+    let web = profile_for(text, "web", &NoIncludes, &CTX, None).unwrap();
+    assert_eq!(
+        web.profile.proxy.unwrap().to_string(),
+        "http://me@proxy.corp:3128"
+    );
+    // Anything else still needs a program, so it stays blocked.
+    let shell = profile_for(text, "shell", &NoIncludes, &CTX, None).unwrap();
+    assert!(shell.blocked.is_some());
+    assert_eq!(shell.profile.proxy, None);
+}
+
+#[test]
 fn routes_resolve_through_the_config() {
     let app = profile_for(ROUTED, "app", &NoIncludes, &CTX, None)
         .unwrap()

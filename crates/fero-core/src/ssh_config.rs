@@ -929,9 +929,18 @@ pub fn profile_for(
                 .map(|h| JumpHost::Profile(format!("{ID_PREFIX}{h}")))
                 .collect();
         }
-        Some(Proxy::Command(_)) => {
-            blocked = Some("ProxyCommand is not supported; use ProxyJump".to_owned());
-        }
+        // A command that only runs a proxy tool goes through that proxy
+        // here, with no program run; any other needs the application.
+        Some(Proxy::Command(argv)) => match crate::proxy::ProxyServer::from_command(argv) {
+            Some(server) => p.proxy = Some(server),
+            None => {
+                blocked = Some(
+                    "ProxyCommand is not supported here, except the usual nc, ncat and \
+                     connect proxy forms; use ProxyJump"
+                        .to_owned(),
+                );
+            }
+        },
         Some(Proxy::Direct) | None => {}
     }
     p.forwards = cfg

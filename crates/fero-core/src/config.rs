@@ -100,6 +100,11 @@ pub struct Profile {
     /// host through the last. See [`ProfileList::jump_chain`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jump: Vec<JumpHost>,
+    /// A SOCKS 5 or HTTP proxy to reach the host through. A profile has a
+    /// proxy or jump hosts, not both; a proxy on the first jump host's
+    /// profile is used to reach that jump host. See [`crate::proxy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<crate::proxy::ProxyServer>,
     /// Port forwards started on connect. See [`Forward`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<Forward>,
@@ -192,6 +197,17 @@ pub enum ProfileError {
     /// More than [`MAX_FORWARDS`] port forwards.
     #[error("too many port forwards (at most {MAX_FORWARDS})")]
     TooManyForwards,
+    /// The proxy cannot be used (its host or user name).
+    #[error("the proxy is not valid")]
+    InvalidProxy,
+    /// Both a proxy and jump hosts; give the first jump host the proxy.
+    #[error(
+        "a session goes through a proxy or jump hosts, not both (give the first jump host the proxy)"
+    )]
+    ProxyAndJump,
+    /// A jump host after the first has a proxy, which would not be used.
+    #[error("jump host {0} has a proxy, but only the first jump host is reached through one")]
+    ProxyNotFirst(String),
 }
 
 impl Profile {
@@ -211,6 +227,7 @@ impl Profile {
             keepalive_secs: default_keepalive(),
             tmux_session: String::new(),
             jump: Vec::new(),
+            proxy: None,
             forwards: Vec::new(),
             auto_reconnect: true,
             log_session: false,
@@ -263,6 +280,14 @@ impl Profile {
         }
         if self.jump.len() > MAX_JUMPS {
             return Err(ProfileError::TooManyJumps);
+        }
+        if let Some(proxy) = &self.proxy {
+            if !proxy.is_valid() {
+                return Err(ProfileError::InvalidProxy);
+            }
+            if !self.jump.is_empty() {
+                return Err(ProfileError::ProxyAndJump);
+            }
         }
         for hop in &self.jump {
             if let JumpHost::Destination(d) = hop {
@@ -422,6 +447,9 @@ impl ProfileList {
         let mut out = Vec::new();
         let mut path = vec![target.id.clone()];
         self.expand_jumps(target, &mut out, &mut path)?;
+        if let Some(p) = out.iter().skip(1).find(|p| p.proxy.is_some()) {
+            return Err(ProfileError::ProxyNotFirst(p.name.clone()));
+        }
         let mut seen = std::collections::HashSet::new();
         for p in out.iter().chain(std::iter::once(target)) {
             let host = p.host.trim().to_ascii_lowercase();
@@ -494,6 +522,51 @@ impl ProfileList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_is_saved_as_its_url_and_checked() {
+        let mut p = Profile::new("web", "web.example.org", "jurgen");
+        p.proxy = crate::proxy::ProxyServer::parse("socks5://me@proxy:1080");
+        let text = toml::to_string(&p).unwrap();
+        assert!(
+            text.contains("proxy = \"socks5://me@proxy:1080\""),
+            "{text}"
+        );
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back, p);
+        assert!(
+            !toml::to_string(&Profile::new("a", "b", "c"))
+                .unwrap()
+                .contains("proxy")
+        );
+        // A password in the URL is refused when read.
+        let bad = text.replace("me@", "me:secret@");
+        assert!(toml::from_str::<Profile>(&bad).is_err());
+        assert_eq!(p.validate(), Ok(()));
+
+        // A proxy or jump hosts, not both.
+        let mut both = p.clone();
+        both.jump = vec![JumpHost::Destination("bastion".into())];
+        assert_eq!(both.validate(), Err(ProfileError::ProxyAndJump));
+
+        // Only the first jump host is reached through a proxy.
+        let mut list = ProfileList::new();
+        let mut first = Profile::new("first", "first.lan", "u");
+        first.proxy = p.proxy.clone();
+        let mut second = Profile::new("second", "second.lan", "u");
+        second.proxy = p.proxy.clone();
+        second.jump = Vec::new();
+        list.upsert(first.clone());
+        list.upsert(second.clone());
+        let mut target = Profile::new("t", "t.lan", "u");
+        target.jump = vec![JumpHost::Profile(first.id.clone())];
+        assert_eq!(list.jump_chain(&target).unwrap().len(), 1);
+        target.jump.push(JumpHost::Profile(second.id.clone()));
+        assert_eq!(
+            list.jump_chain(&target),
+            Err(ProfileError::ProxyNotFirst("second".into()))
+        );
+    }
 
     #[test]
     fn toml_round_trip_and_defaults() {

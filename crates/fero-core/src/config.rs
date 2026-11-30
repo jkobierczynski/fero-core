@@ -123,6 +123,13 @@ pub struct Profile {
     /// connects. Where and how is up to the application. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_session: bool,
+    /// Forward the SSH agent to the host (`ForwardAgent`): programs there
+    /// may ask it for signatures. Off by default. fero-core only accepts
+    /// the server's agent channels when the application asks for them
+    /// ([`Session::accept_agent_forwarding`](crate::ssh::Session::accept_agent_forwarding));
+    /// what is answered on them is up to the application.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_agent: bool,
 }
 
 fn yes() -> bool {
@@ -237,6 +244,7 @@ impl Profile {
             proxy: None,
             proxy_command: Vec::new(),
             forwards: Vec::new(),
+            forward_agent: false,
             auto_reconnect: true,
             log_session: false,
         }

@@ -606,3 +606,72 @@ fn agent_authentication() {
             .output();
     }
 }
+
+/// The agent requests a test reads off a forwarded agent channel: the
+/// first message's type, answered with an empty key list.
+#[cfg(unix)]
+async fn answer_no_identities(mut s: fero_core::ssh::BoxedAgentStream) -> u8 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len).await.unwrap();
+    let mut msg = vec![0u8; u32::from_be_bytes(len) as usize];
+    s.read_exact(&mut msg).await.unwrap();
+    // SSH_AGENT_IDENTITIES_ANSWER, no keys.
+    s.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).await.unwrap();
+    s.flush().await.unwrap();
+    msg[0]
+}
+
+// Windows' sshd has no agent forwarding to test against.
+#[cfg(unix)]
+#[test]
+fn agent_forwarding_reaches_the_application_only_when_accepted() {
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    block_on(async {
+        let s = sshd.connect_authenticated().await;
+        // Asked for, but not accepted here: the server's channel is refused.
+        let mut ch = s
+            .open_shell_with(&PtyRequest::new(100, 24), true)
+            .await
+            .unwrap();
+        let mut term = Terminal::new(100, 24, TerminalSettings::default());
+        ch.write(b"ssh-add -l; echo FIRST$?\n").await.unwrap();
+        read_until(&mut ch, &mut term, |l| {
+            l.iter().any(|x| x.starts_with("FIRST"))
+        })
+        .await;
+        let screen = term.screen_text();
+        assert!(
+            !screen.contains("FIRST0") && !screen.contains("no identities"),
+            "{screen}"
+        );
+
+        // Accepted: the agent protocol arrives on a stream.
+        let mut agents = s.accept_agent_forwarding();
+        let served =
+            tokio::spawn(async move { answer_no_identities(agents.recv().await.unwrap()).await });
+        ch.write(b"ssh-add -l; echo SECOND$?\n").await.unwrap();
+        read_until(&mut ch, &mut term, |l| l.iter().any(|x| x == "SECOND1")).await;
+        assert!(
+            term.screen_text().contains("no identities"),
+            "{}",
+            term.screen_text()
+        );
+        // SSH_AGENTC_REQUEST_IDENTITIES.
+        assert_eq!(served.await.unwrap(), 11);
+
+        // A connection that never asks gets no agent at all. (sshd's agent
+        // socket is per connection: once asked, later shells on the same
+        // connection have it too.)
+        let s = sshd.connect_authenticated().await;
+        let mut plain = s.open_shell(&PtyRequest::new(100, 24)).await.unwrap();
+        let mut t2 = Terminal::new(100, 24, TerminalSettings::default());
+        plain
+            .write(b"echo SOCK${SSH_AUTH_SOCK:+set}END\n")
+            .await
+            .unwrap();
+        read_until(&mut plain, &mut t2, |l| l.iter().any(|x| x == "SOCKEND")).await;
+    });
+}

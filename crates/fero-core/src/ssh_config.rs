@@ -1041,6 +1041,7 @@ pub fn profile_for(
     if let Some(s) = cfg.server_alive_interval {
         p.keepalive_secs = s;
     }
+    p.forward_agent = cfg.forward_agent == Some(true);
     let mut blocked = None;
     match &cfg.proxy {
         Some(Proxy::Jump(hops)) => {
@@ -1091,7 +1092,6 @@ pub fn profile_for(
     note(!cfg.certificate_files.is_empty(), "CertificateFile");
     note(cfg.identities_only.is_some(), "IdentitiesOnly");
     note(cfg.identity_agent.is_some(), "IdentityAgent");
-    note(cfg.forward_agent == Some(true), "ForwardAgent");
     note(
         cfg.remote_command.as_deref().is_some_and(|c| !c.is_empty()),
         "RemoteCommand",

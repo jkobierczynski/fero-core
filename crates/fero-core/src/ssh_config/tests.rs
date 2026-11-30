@@ -487,6 +487,7 @@ Host app
     LocalForward 8080 localhost:80
     ServerAliveInterval 15
     RemoteCommand top
+    ForwardAgent yes
 Host bastion
     HostName bastion.example.org
     Port 2222
@@ -526,6 +527,8 @@ fn profiles_from_the_config() {
     assert_eq!(app.blocked, None);
     assert_eq!(app.ignored, vec!["RemoteCommand"]);
     assert_eq!(p.validate(), Ok(()));
+    // ForwardAgent is the profile's now, not ignored; off where unset.
+    assert!(p.forward_agent);
 
     // Given user and port win; the key path sees the user.
     let b = profile_for(ROUTED, "root@bastion:2200", &NoIncludes, &CTX, None).unwrap();
@@ -543,6 +546,7 @@ fn profiles_from_the_config() {
         ("box.lan", "jk")
     );
     assert_eq!(plain.profile.auth, AuthPreference::Agent);
+    assert!(!plain.profile.forward_agent);
     assert!(profile_for("", "-oProxyCommand=x", &NoIncludes, &CTX, None).is_none());
     // ProxyCommand cannot be followed, so the host is blocked rather than
     // connected directly.

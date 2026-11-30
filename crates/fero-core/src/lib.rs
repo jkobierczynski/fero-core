@@ -28,6 +28,7 @@ pub mod sanitize;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;
+pub mod sshfp;
 pub mod term;
 pub mod tmux;
 pub mod traits;

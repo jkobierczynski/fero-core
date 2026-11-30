@@ -714,3 +714,18 @@ fn update_host_keys_from_the_config() {
     assert!(p("Host h\n  UpdateHostKeys ask\n"));
     assert!(!p("Host h\n  UpdateHostKeys no\n"));
 }
+
+#[test]
+fn verify_host_key_dns_from_the_config() {
+    use crate::config::VerifyHostKeyDns as V;
+    let p = |text: &str| {
+        profile_for(text, "h", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .verify_host_key_dns
+    };
+    assert_eq!(p("Host h\n  User x\n"), V::No);
+    assert_eq!(p("Host h\n  VerifyHostKeyDNS ask\n"), V::Ask);
+    assert_eq!(p("Host h\n  VerifyHostKeyDNS yes\n"), V::Yes);
+    assert_eq!(p("Host h\n  VerifyHostKeyDNS no\n"), V::No);
+}

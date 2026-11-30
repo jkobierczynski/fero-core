@@ -131,6 +131,10 @@ pub struct Profile {
     /// On by default, as in OpenSSH.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub update_host_keys: bool,
+    /// Look the host key up in DNS (SSHFP records, OpenSSH's
+    /// `VerifyHostKeyDNS`). See [`crate::sshfp`]. Off by default.
+    #[serde(default, skip_serializing_if = "VerifyHostKeyDns::is_no")]
+    pub verify_host_key_dns: VerifyHostKeyDns,
     /// Keep a log of the session's terminal output from the moment it
     /// connects. Where and how is up to the application. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -149,6 +153,27 @@ pub struct Profile {
     /// ([`Session::accept_x11`](crate::ssh::Session::accept_x11)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_x11: bool,
+}
+
+/// Whether to look host keys up in DNS (SSHFP), as OpenSSH's
+/// `VerifyHostKeyDNS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyHostKeyDns {
+    /// Do not look.
+    #[default]
+    No,
+    /// Look, and show what DNS says when asking about an unknown key.
+    Ask,
+    /// Look; a match DNSSEC validated is trusted without asking for a key
+    /// not yet known. Anything else is shown when asking.
+    Yes,
+}
+
+impl VerifyHostKeyDns {
+    fn is_no(&self) -> bool {
+        *self == Self::No
+    }
 }
 
 fn yes() -> bool {
@@ -268,6 +293,7 @@ impl Profile {
             forward_x11: false,
             auto_reconnect: true,
             update_host_keys: true,
+            verify_host_key_dns: VerifyHostKeyDns::No,
             log_session: false,
         }
     }

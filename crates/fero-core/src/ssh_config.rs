@@ -68,6 +68,8 @@ pub struct HostConfig {
     pub forward_x11: Option<bool>,
     /// `UpdateHostKeys` (`ask` counts as yes).
     pub update_host_keys: Option<bool>,
+    /// `VerifyHostKeyDNS`.
+    pub verify_host_key_dns: Option<crate::config::VerifyHostKeyDns>,
     /// Per `KexAlgorithms`, `Ciphers` and `MACs` (the first of each, as in
     /// OpenSSH): whether it names an algorithm only the legacy switch
     /// offers (with or without `+` or `^`).
@@ -709,6 +711,13 @@ fn apply(
             }
             "forwardagent" if cfg.forward_agent.is_none() => cfg.forward_agent = flag(&args),
             "forwardx11" if cfg.forward_x11.is_none() => cfg.forward_x11 = flag(&args),
+            "verifyhostkeydns" if cfg.verify_host_key_dns.is_none() => {
+                use crate::config::VerifyHostKeyDns as V;
+                cfg.verify_host_key_dns = match args.first().map(|a| a.to_ascii_lowercase()) {
+                    Some(a) if a == "ask" => Some(V::Ask),
+                    _ => flag(&args).map(|on| if on { V::Yes } else { V::No }),
+                };
+            }
             "updatehostkeys" if cfg.update_host_keys.is_none() => {
                 cfg.update_host_keys = match args.first().map(|a| a.to_ascii_lowercase()) {
                     Some(a) if a == "ask" => Some(true),
@@ -1076,6 +1085,7 @@ pub fn profile_for(
     p.forward_agent = cfg.forward_agent == Some(true);
     p.forward_x11 = cfg.forward_x11 == Some(true);
     p.update_host_keys = cfg.update_host_keys != Some(false);
+    p.verify_host_key_dns = cfg.verify_host_key_dns.unwrap_or_default();
     p.legacy_algorithms = cfg.legacy_algorithms.contains(&Some(true));
     let mut blocked = None;
     match &cfg.proxy {

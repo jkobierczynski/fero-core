@@ -701,3 +701,16 @@ fn forward_x11_from_the_config() {
     assert!(!p("Host h\n  ForwardX11 no\nHost *\n  ForwardX11 yes\n"));
     assert!(!p("Host h\n  User x\n"));
 }
+
+#[test]
+fn update_host_keys_from_the_config() {
+    let p = |text: &str| {
+        profile_for(text, "h", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .update_host_keys
+    };
+    assert!(p("Host h\n  User x\n"));
+    assert!(p("Host h\n  UpdateHostKeys ask\n"));
+    assert!(!p("Host h\n  UpdateHostKeys no\n"));
+}

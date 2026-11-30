@@ -160,6 +160,8 @@ pub struct SshdOptions {
     pub extra_config: &'static str,
     /// Give the server a host certificate from a new CA ([`Sshd::ca_pub`]).
     pub host_cert: Option<HostCert>,
+    /// A second host key of this type ([`Sshd::host2_pub`]).
+    pub second_host_key: Option<&'static str>,
 }
 
 /// A host certificate's principals (`-n`) and validity (`-V`).
@@ -175,6 +177,7 @@ impl Default for SshdOptions {
             user_key: "ed25519",
             extra_config: "",
             host_cert: None,
+            second_host_key: None,
         }
     }
 }
@@ -191,6 +194,8 @@ pub struct Sshd {
     pub user_key_path: PathBuf,
     /// The CA that signed the host certificate (`type base64 comment`).
     pub ca_pub: Option<String>,
+    /// The second host key (`type base64 comment`).
+    pub host2_pub: Option<String>,
     log: PathBuf,
     pub dir: TempDir,
 }
@@ -212,6 +217,16 @@ impl Sshd {
         std::fs::copy(d.join("user.pub"), d.join("authorized_keys")).unwrap();
 
         let host_pub = read(&d.join("host.pub")).trim().to_owned();
+        let (host2_pub, host2_line) = match opts.second_host_key {
+            None => (None, String::new()),
+            Some(kind) => {
+                let k = keygen(&sshd, d, "host2", kind);
+                (
+                    Some(read(&d.join("host2.pub")).trim().to_owned()),
+                    format!("HostKey {}\n", cfg_path(&k)),
+                )
+            }
+        };
         let (ca_pub, cert_line) = match &opts.host_cert {
             None => (None, String::new()),
             Some(c) => {
@@ -264,6 +279,7 @@ impl Sshd {
                      Subsystem sftp internal-sftp\n\
                      {pam}\
                      {cert_line}\
+                     {host2_line}\
                      {extra}\n",
                     host = cfg_path(&host),
                     ak = cfg_path(&d.join("authorized_keys")),
@@ -292,6 +308,7 @@ impl Sshd {
                 host_pub: host_pub.clone(),
                 user_key_path: user_key_path.clone(),
                 ca_pub: ca_pub.clone(),
+                host2_pub: host2_pub.clone(),
                 log,
                 dir,
             };

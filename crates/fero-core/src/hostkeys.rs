@@ -251,6 +251,32 @@ impl KnownHosts {
         Ok(())
     }
 
+    /// Whether `key` is marked `@revoked`.
+    #[must_use]
+    pub fn is_revoked_key(&self, key: &PublicKey) -> bool {
+        self.is_revoked(key.key_data())
+    }
+
+    /// The keys recorded for `host` on `port`, when every line recording
+    /// them names this host alone (hashed, or one plain name without
+    /// wildcards): only such lines may be rewritten by an update. `None`
+    /// otherwise.
+    #[must_use]
+    pub fn exclusive_keys(&self, host: &str, port: u16) -> Option<Vec<PublicKey>> {
+        let name = host_name(host, port);
+        let mut keys = Vec::new();
+        for e in &self.entries {
+            if e.marker != Marker::None || !hosts_match(&e.hosts, &name) {
+                continue;
+            }
+            if !is_exclusive(&e.hosts, &name) {
+                return None;
+            }
+            keys.push(e.key.clone());
+        }
+        Some(keys)
+    }
+
     fn recorded<'a>(&'a self, host: &str, port: u16) -> impl Iterator<Item = &'a PublicKey> {
         let name = host_name(host, port);
         self.entries
@@ -315,6 +341,14 @@ fn hosts_match(hosts: &Hosts, name: &str) -> bool {
             }
             matched
         }
+    }
+}
+
+/// Whether a line's hosts are `name` alone.
+fn is_exclusive(hosts: &Hosts, name: &str) -> bool {
+    match hosts {
+        Hosts::Hashed { .. } => true,
+        Hosts::Patterns(p) => p.len() == 1 && p[0] == name,
     }
 }
 
@@ -410,6 +444,47 @@ impl KnownHostsStore {
                 .read(&StorageKey::KnownHosts)?
                 .unwrap_or_default(),
         ))
+    }
+
+    /// Apply what [`Session::host_key_update`](crate::ssh::Session::host_key_update)
+    /// found: remove the lines of the keys the server no longer has (only
+    /// lines naming this host alone), then append the new keys. Other
+    /// lines, comments included, are kept as they are.
+    ///
+    /// # Errors
+    /// Storage cannot be read or written, or a key cannot be encoded.
+    pub fn apply_update(&self, update: &crate::ssh::HostKeyUpdate) -> io::Result<()> {
+        let data = self
+            .storage
+            .read(&StorageKey::KnownHosts)?
+            .unwrap_or_default();
+        let name = host_name(&update.host, update.port);
+        let mut out = String::new();
+        for line in String::from_utf8_lossy(&data).lines() {
+            let drop = parse_line(line.trim()).is_some_and(|e| {
+                e.marker == Marker::None
+                    && hosts_match(&e.hosts, &name)
+                    && is_exclusive(&e.hosts, &name)
+                    && update
+                        .removed
+                        .iter()
+                        .any(|k| k.key_data() == e.key.key_data())
+            });
+            if !drop {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        for key in &update.added {
+            out.push_str(&format_entry(
+                &update.host,
+                update.port,
+                key,
+                self.hash_new_entries,
+            )?);
+            out.push('\n');
+        }
+        self.storage.write(&StorageKey::KnownHosts, out.as_bytes())
     }
 
     /// Append `key` for `host`/`port`. Existing lines are kept unchanged.

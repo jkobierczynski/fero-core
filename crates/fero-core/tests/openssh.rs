@@ -894,3 +894,111 @@ fn host_certificates_for_other_names_or_times_are_refused() {
         });
     }
 }
+
+#[test]
+fn update_host_keys_adds_proven_keys_and_drops_stale_ones() {
+    let Some(sshd) = Sshd::start(SshdOptions {
+        second_host_key: Some("ecdsa"),
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    let port = sshd.port;
+    let host = sshd.host_pub.clone();
+    let host2 = sshd.host2_pub.clone().unwrap();
+    let key = |line: &str| russh::keys::PublicKey::from_openssh(line).unwrap();
+    let stale = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILD9CB+QQtrtJGxuJaZJjWP21wnWGjzGRxrLaBL1cDMV";
+    block_on(async {
+        let name = format!("[127.0.0.1]:{port}");
+        let storage = Arc::new(MemoryStorage::new());
+        let start = format!("# mine\n{name} {host}\n{name} {stale}\nother.example {stale}\n");
+        storage
+            .write(&StorageKey::KnownHosts, start.as_bytes())
+            .unwrap();
+        let store = KnownHostsStore::new(storage.clone()).hash_new_entries(false);
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            store.clone(),
+            Arc::new(CountingPolicy::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(sshd.user_key())
+                .await
+                .unwrap()
+                .is_success()
+        );
+        let u = s
+            .host_key_update(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("an update");
+        assert_eq!(u.added.len(), 1);
+        assert_eq!(u.added[0].key_data(), key(&host2).key_data());
+        assert_eq!(u.removed.len(), 1);
+        assert_eq!(u.removed[0].key_data(), key(stale).key_data());
+        store.apply_update(&u).unwrap();
+        let after = known_hosts_text(&storage);
+        assert!(
+            after.starts_with(&format!("# mine\n{name} {host}\nother.example {stale}\n")),
+            "{after}"
+        );
+        assert!(
+            after.contains(&format!(
+                "{name} {}",
+                host2.split(' ').take(2).collect::<Vec<_>>().join(" ")
+            )),
+            "{after}"
+        );
+        assert!(!after.contains(&format!("{name} {stale}")));
+        // Now nothing is left to change.
+        s.disconnect().await.unwrap();
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            store.clone(),
+            Arc::new(CountingPolicy::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(sshd.user_key())
+                .await
+                .unwrap()
+                .is_success()
+        );
+        assert_eq!(
+            s.host_key_update(Duration::from_secs(5)).await.unwrap(),
+            None
+        );
+
+        // A line shared with other names: no update.
+        let storage = Arc::new(MemoryStorage::new());
+        let shared = format!("{name},alias.example {host}\n");
+        storage
+            .write(&StorageKey::KnownHosts, shared.as_bytes())
+            .unwrap();
+        let store = KnownHostsStore::new(storage.clone()).hash_new_entries(false);
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            store,
+            Arc::new(CountingPolicy::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(sshd.user_key())
+                .await
+                .unwrap()
+                .is_success()
+        );
+        assert_eq!(
+            s.host_key_update(Duration::from_secs(5)).await.unwrap(),
+            None
+        );
+        assert_eq!(known_hosts_text(&storage), shared);
+    });
+}

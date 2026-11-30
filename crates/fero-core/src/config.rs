@@ -124,6 +124,13 @@ pub struct Profile {
     /// shell exits or the server ends the session). On by default.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub auto_reconnect: bool,
+    /// Keep `known_hosts` up to date with the host keys the server lists
+    /// after the login (OpenSSH's `UpdateHostKeys`): new keys once the
+    /// server proved it holds them, and keys it no longer has removed. See
+    /// [`Session::host_key_update`](crate::ssh::Session::host_key_update).
+    /// On by default, as in OpenSSH.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub update_host_keys: bool,
     /// Keep a log of the session's terminal output from the moment it
     /// connects. Where and how is up to the application. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -260,6 +267,7 @@ impl Profile {
             forward_agent: false,
             forward_x11: false,
             auto_reconnect: true,
+            update_host_keys: true,
             log_session: false,
         }
     }

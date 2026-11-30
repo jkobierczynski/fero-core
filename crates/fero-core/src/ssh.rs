@@ -410,7 +410,31 @@ struct Shared {
     x11_forward: Option<tokio::sync::mpsc::Sender<X11Connection>>,
     /// The host proved itself with a certificate.
     host_certificate: Option<HostCertificateInfo>,
+    /// The plain host key the server proved itself with.
+    used_key: Option<PublicKey>,
+    /// The host keys the server listed after the login
+    /// (`hostkeys-00@openssh.com`), not yet proven.
+    announced: Option<Vec<PublicKey>>,
 }
+
+/// What the server's list of host keys would change in `known_hosts`
+/// (OpenSSH's `UpdateHostKeys`), from [`Session::host_key_update`]. The
+/// added keys are proven: the server signed with each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostKeyUpdate {
+    /// Host as connected to.
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Keys the server has that `known_hosts` does not record.
+    pub added: Vec<PublicKey>,
+    /// Keys `known_hosts` records that the server no longer has.
+    pub removed: Vec<PublicKey>,
+}
+
+/// Most host keys of a server considered at once.
+const MAX_ANNOUNCED: usize = 16;
 
 /// The host certificate a connection was accepted with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,6 +623,8 @@ struct Handler {
     policy: Arc<dyn HostKeyPolicy>,
     algorithms: AlgorithmPolicy,
     shared: Arc<Mutex<Shared>>,
+    /// Woken when the server lists its host keys.
+    announced: Arc<tokio::sync::Notify>,
 }
 
 impl client::Handler for Handler {
@@ -652,6 +678,9 @@ impl client::Handler for Handler {
         if !allowed {
             return Err(Error::AlgorithmNotAllowed(alg.to_string()));
         }
+        if let Ok(mut s) = self.shared.lock() {
+            s.used_key = Some(key.clone());
+        }
         match self.known_hosts.load()?.check(&self.host, self.port, key) {
             HostKeyStatus::Known => Ok(true),
             HostKeyStatus::Revoked => Err(Error::HostKeyRevoked {
@@ -681,6 +710,21 @@ impl client::Handler for Handler {
                 }
             }
         }
+    }
+
+    async fn openssh_ext_host_keys_announced(
+        &mut self,
+        keys: Vec<PublicKey>,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        if let Ok(mut s) = self.shared.lock() {
+            // Once per connection, a bounded number.
+            if s.announced.is_none() {
+                s.announced = Some(keys.into_iter().take(MAX_ANNOUNCED).collect());
+            }
+        }
+        self.announced.notify_waiters();
+        Ok(())
     }
 
     async fn kex_done(
@@ -901,6 +945,11 @@ pub struct Session {
     /// The jump host this connection runs through; kept open as long as
     /// this session exists.
     via: Option<Arc<Session>>,
+    host: String,
+    port: u16,
+    known_hosts: KnownHostsStore,
+    /// Woken when the server lists its host keys.
+    announced: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for Session {
@@ -978,13 +1027,15 @@ impl Session {
             ..Default::default()
         };
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let announced = Arc::new(tokio::sync::Notify::new());
         let handler = Handler {
             host: options.host.clone(),
             port: options.port,
-            known_hosts,
+            known_hosts: known_hosts.clone(),
             policy,
             algorithms: options.algorithms.clone(),
             shared: shared.clone(),
+            announced: announced.clone(),
         };
         let handle = client::connect_stream(Arc::new(config), stream, handler).await?;
         Ok(Self {
@@ -994,6 +1045,10 @@ impl Session {
             shared,
             name: host_name(&options.host, options.port),
             via,
+            host: options.host.clone(),
+            port: options.port,
+            known_hosts,
+            announced,
         })
     }
 
@@ -1133,6 +1188,88 @@ impl Session {
     #[must_use]
     pub fn banner(&self) -> Option<String> {
         self.shared.lock().ok().and_then(|s| s.banner.clone())
+    }
+
+    /// What the server's own list of its host keys (sent after the login,
+    /// as OpenSSH's sshd does) would change in `known_hosts`, waiting up to
+    /// `wait` for the list. Keys new to `known_hosts` are proven first (the
+    /// server signs with each). `None` when nothing would change, or when
+    /// no update applies: the server sent no list (in time), proving
+    /// failed, the host proved itself with a certificate, the list lacks the
+    /// key the server used, or `known_hosts` records the host on lines
+    /// shared with other names (patterns, several names), as in OpenSSH.
+    /// Only keys of allowed algorithms count. Apply it with
+    /// [`KnownHostsStore::apply_update`](crate::hostkeys::KnownHostsStore::apply_update).
+    ///
+    /// # Errors
+    /// `known_hosts` cannot be read.
+    pub async fn host_key_update(&self, wait: Duration) -> Result<Option<HostKeyUpdate>> {
+        let announced = {
+            let listed = || self.shared.lock().ok().and_then(|s| s.announced.clone());
+            match listed() {
+                Some(k) => k,
+                None => {
+                    let notified = self.announced.notified();
+                    // It may have come in between.
+                    if let Some(k) = listed() {
+                        k
+                    } else {
+                        let _ = tokio::time::timeout(wait, notified).await;
+                        match listed() {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        }
+                    }
+                }
+            }
+        };
+        let (used, certified) = match self.shared.lock() {
+            Ok(s) => (s.used_key.clone(), s.host_certificate.is_some()),
+            Err(_) => return Ok(None),
+        };
+        let Some(used) = used else { return Ok(None) };
+        if certified {
+            return Ok(None);
+        }
+        let policy = &self.algorithms;
+        let announced: Vec<PublicKey> = announced
+            .into_iter()
+            .filter(|k| match k.algorithm() {
+                Algorithm::Rsa { .. } => policy.allow_rsa_sha2,
+                ref a => policy.allows_key(a),
+            })
+            .collect();
+        if !announced.iter().any(|k| k.key_data() == used.key_data()) {
+            return Ok(None);
+        }
+        let db = self.known_hosts.load()?;
+        let Some(recorded) = db.exclusive_keys(&self.host, self.port) else {
+            return Ok(None);
+        };
+        let added: Vec<PublicKey> = announced
+            .iter()
+            .filter(|k| {
+                !recorded.iter().any(|r| r.key_data() == k.key_data()) && !db.is_revoked_key(k)
+            })
+            .cloned()
+            .collect();
+        let removed: Vec<PublicKey> = recorded
+            .iter()
+            .filter(|r| !announced.iter().any(|k| k.key_data() == r.key_data()))
+            .cloned()
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            return Ok(None);
+        }
+        if !added.is_empty() && self.handle.hostkeys_prove(added.clone()).await.is_err() {
+            return Ok(None);
+        }
+        Ok(Some(HostKeyUpdate {
+            host: self.host.clone(),
+            port: self.port,
+            added,
+            removed,
+        }))
     }
 
     /// The host certificate the server was accepted with, if it showed one.

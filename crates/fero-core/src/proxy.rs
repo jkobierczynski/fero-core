@@ -59,6 +59,15 @@ impl Kind {
         }
     }
 
+    /// Its name for people: `SOCKS 5` or `HTTP`.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Socks5 => "SOCKS 5",
+            Kind::Http => "HTTP",
+        }
+    }
+
     /// The URL scheme: `socks5` or `http`.
     pub fn scheme(self) -> &'static str {
         match self {

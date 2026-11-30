@@ -337,7 +337,17 @@ struct Shared {
     remote_forwards: Vec<RemoteEntry>,
     /// How the connection ended, once it has.
     end: Option<SessionEnd>,
+    /// Where the server's agent channels go; `None`: they are refused.
+    agent_forward: Option<tokio::sync::mpsc::Sender<BoxedAgentStream>>,
 }
+
+/// A channel the server opened to the forwarded agent
+/// (`auth-agent@openssh.com`): the agent protocol, as from a client.
+pub type BoxedAgentStream = Box<dyn crate::traits::AsyncStream>;
+
+/// How many of the server's agent channels may wait for the application;
+/// more are refused.
+const AGENT_QUEUE: usize = 8;
 
 /// How a connection ended, from [`Session::end_reason`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,6 +561,31 @@ impl client::Handler for Handler {
             originator_port: u16::try_from(originator_port).unwrap_or(0),
             stream: Box::new(channel.into_stream()),
         });
+        Ok(())
+    }
+
+    /// Refused unless the application accepts agent channels (russh would
+    /// accept them by default).
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        let sender = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.agent_forward.clone());
+        let permit = sender.as_ref().and_then(|s| s.try_reserve().ok());
+        let Some(permit) = permit else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        permit.send(Box::new(channel.into_stream()));
         Ok(())
     }
 }
@@ -1034,10 +1069,38 @@ impl Session {
 
     /// Open a session channel with a PTY and start the user's shell.
     pub async fn open_shell(&self, pty: &PtyRequest) -> Result<Channel> {
+        self.open_shell_with(pty, false).await
+    }
+
+    /// [`open_shell`](Self::open_shell), asking the server to forward the
+    /// agent to it when `forward_agent` is set (`auth-agent-req@openssh.com`,
+    /// sent before the shell starts, as OpenSSH does). The server's agent
+    /// channels are refused until [`accept_agent_forwarding`](Self::accept_agent_forwarding)
+    /// is called.
+    pub async fn open_shell_with(&self, pty: &PtyRequest, forward_agent: bool) -> Result<Channel> {
         let channel = self.handle.channel_open_session().await?;
+        if forward_agent {
+            // No answer is asked for: a server that does not forward
+            // agents just never opens a channel.
+            channel.agent_forward(false).await?;
+        }
         pty.request(&channel).await?;
         channel.request_shell(true).await?;
         Ok(Channel::new(channel))
+    }
+
+    /// Accept the server's agent channels from now on: each one comes out
+    /// of the returned receiver, a few at most waiting (more are refused).
+    /// Calling it again hands later channels to the new receiver; dropping
+    /// the receiver refuses them again. Every channel speaks the agent
+    /// protocol on behalf of programs on the server; answer it with care
+    /// (fero-core answers nothing on it).
+    pub fn accept_agent_forwarding(&self) -> tokio::sync::mpsc::Receiver<BoxedAgentStream> {
+        let (tx, rx) = tokio::sync::mpsc::channel(AGENT_QUEUE);
+        if let Ok(mut s) = self.shared.lock() {
+            s.agent_forward = Some(tx);
+        }
+        rx
     }
 
     /// Open an SFTP session on a new channel of this connection.

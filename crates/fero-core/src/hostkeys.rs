@@ -404,6 +404,104 @@ pub fn format_entry(host: &str, port: u16, key: &PublicKey, hashed: bool) -> io:
     ))
 }
 
+/// What a `known_hosts` line is, as a known hosts manager lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    /// A trusted host key.
+    HostKey,
+    /// `@cert-authority`: a CA trusted to sign host certificates.
+    CertAuthority,
+    /// `@revoked`: a key that is always refused.
+    Revoked,
+    /// A line that verification skips: an unknown `@` marker, a hashed
+    /// name or key that does not decode, or too few fields.
+    Unreadable,
+}
+
+/// One line of a `known_hosts` database that is not blank or a comment.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    /// 1-based line number.
+    pub line: usize,
+    /// The line as it is in the file (without its line end), so a removal
+    /// can check it is still there.
+    pub text: String,
+    /// What the line is.
+    pub kind: LineKind,
+    /// The host patterns as written; `None` for a hashed name
+    /// (`|1|salt|hash`), which only a host name looked up can match.
+    pub hosts: Option<String>,
+    /// The key type the line names (`ssh-ed25519`, …).
+    pub key_type: String,
+    /// The key; `None` for an unreadable line.
+    pub key: Option<PublicKey>,
+    /// Whatever follows the key.
+    pub comment: String,
+    parsed: Option<Hosts>,
+}
+
+impl Listing {
+    /// Whether verification of `host` on `port` would use this line: a
+    /// hashed name is checked against the name, a pattern list matched with
+    /// its wildcards and `!` negations.
+    #[must_use]
+    pub fn matches_host(&self, host: &str, port: u16) -> bool {
+        self.parsed
+            .as_ref()
+            .is_some_and(|h| hosts_match(h, &host_name(host, port)))
+    }
+}
+
+/// Every line of `known_hosts` data that is not blank or a comment, in
+/// order, unreadable ones included so they can be found and removed.
+#[must_use]
+pub fn list(data: &[u8]) -> Vec<Listing> {
+    String::from_utf8_lossy(data)
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| list_line(i + 1, line))
+        .collect()
+}
+
+fn list_line(line_no: usize, line: &str) -> Option<Listing> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut fields = trimmed.split_ascii_whitespace();
+    let first = fields.next()?;
+    let host_field = if first.starts_with('@') {
+        fields.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let key_type = fields.next().unwrap_or_default().to_owned();
+    let _key = fields.next();
+    let comment = fields.collect::<Vec<_>>().join(" ");
+    let entry = parse_line(trimmed);
+    let kind = match entry.as_ref().map(|e| e.marker) {
+        None => LineKind::Unreadable,
+        Some(Marker::None) => LineKind::HostKey,
+        Some(Marker::CertAuthority) => LineKind::CertAuthority,
+        Some(Marker::Revoked) => LineKind::Revoked,
+    };
+    let hosts = (!host_field.starts_with("|1|")).then(|| host_field.to_owned());
+    let (parsed, key) = match entry {
+        Some(e) => (Some(e.hosts), Some(e.key)),
+        None => (None, None),
+    };
+    Some(Listing {
+        line: line_no,
+        text: line.trim_end_matches(['\r', '\n']).to_owned(),
+        kind,
+        hosts,
+        key_type,
+        key,
+        comment,
+        parsed,
+    })
+}
+
 /// The `known_hosts` database behind a [`Storage`].
 #[derive(Clone)]
 pub struct KnownHostsStore {
@@ -499,6 +597,48 @@ impl KnownHostsStore {
         data.extend_from_slice(format_entry(host, port, key, self.hash_new_entries)?.as_bytes());
         data.push(b'\n');
         self.storage.write(&StorageKey::KnownHosts, &data)
+    }
+    /// Remove whole lines, each given by its 1-based number and its text
+    /// as [`list`] showed it. Nothing is written when any of them is no
+    /// longer there as listed (the database changed since): the error
+    /// says so, and the caller lists it again. Kept lines are copied byte
+    /// for byte, line ends included. Returns how many lines went.
+    ///
+    /// # Errors
+    /// Storage cannot be read or written, or a line changed.
+    pub fn remove_lines(&self, lines: &[(usize, String)]) -> io::Result<usize> {
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        let raw = self
+            .storage
+            .read(&StorageKey::KnownHosts)?
+            .unwrap_or_default();
+        let parts: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+        for (n, expected) in lines {
+            let found = n
+                .checked_sub(1)
+                .and_then(|i| parts.get(i))
+                .is_some_and(|l| {
+                    String::from_utf8_lossy(l).trim_end_matches(['\r', '\n']) == expected
+                });
+            if !found {
+                return Err(io::Error::other(format!(
+                    "known_hosts changed since it was listed (line {n}); nothing was removed"
+                )));
+            }
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        let mut removed = 0;
+        for (i, part) in parts.into_iter().enumerate() {
+            if lines.iter().any(|(n, _)| *n == i + 1) {
+                removed += 1;
+            } else {
+                out.extend_from_slice(part);
+            }
+        }
+        self.storage.write(&StorageKey::KnownHosts, &out)?;
+        Ok(removed)
     }
 }
 
@@ -753,5 +893,66 @@ mod tests {
             HostKeyStatus::Known
         );
         assert_eq!(db.check("keep.me", 22, &key(KEY_C)), HostKeyStatus::Known);
+    }
+
+    #[test]
+    fn lists_every_kind_of_line_and_matches_hashed_names() {
+        let key = key(KEY_A);
+        let ka = KEY_A;
+        let hashed = format_entry("hashed.example", 2222, &key, true).unwrap();
+        let data = format!(
+            "# comment\n\nplain.example,*.wild {ka} my note\n@cert-authority *.ca {ka}\n\
+             @revoked * {ka}\n@bogus x {ka}\nbroken ssh-ed25519 AAAA\n{hashed}\r\n"
+        );
+        let l = list(data.as_bytes());
+        let kinds: Vec<LineKind> = l.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::HostKey,
+                LineKind::CertAuthority,
+                LineKind::Revoked,
+                LineKind::Unreadable,
+                LineKind::Unreadable,
+                LineKind::HostKey,
+            ]
+        );
+        assert_eq!(l[0].line, 3);
+        assert_eq!(l[0].hosts.as_deref(), Some("plain.example,*.wild"));
+        assert_eq!(l[0].comment, "my note");
+        assert_eq!(l[0].key_type, "ssh-ed25519");
+        assert!(l[0].key.is_some() && l[3].key.is_none());
+        assert!(l[0].matches_host("a.wild", 22));
+        assert!(!l[0].matches_host("plain.example", 2222));
+        assert_eq!(l[5].hosts, None);
+        assert_eq!(l[5].text, hashed);
+        assert!(l[5].matches_host("hashed.example", 2222));
+        assert!(!l[5].matches_host("hashed.example", 22));
+    }
+
+    #[test]
+    fn removes_listed_lines_only_when_unchanged() {
+        let ka = KEY_B;
+        let storage = Arc::new(MemoryStorage::new());
+        let data = format!("# keep\r\na {ka}\r\nb {ka}\nc {ka}");
+        storage
+            .write(&StorageKey::KnownHosts, data.as_bytes())
+            .unwrap();
+        let store = KnownHostsStore::new(storage.clone());
+        let l = list(data.as_bytes());
+        let pick = |i: usize| (l[i].line, l[i].text.clone());
+        // A stale pick removes nothing.
+        let err = store.remove_lines(&[pick(0), (3, "changed".into())]);
+        assert!(err.is_err());
+        assert_eq!(
+            storage.read(&StorageKey::KnownHosts).unwrap().unwrap(),
+            data.as_bytes()
+        );
+        assert_eq!(store.remove_lines(&[pick(0), pick(2)]).unwrap(), 2);
+        assert_eq!(
+            String::from_utf8(storage.read(&StorageKey::KnownHosts).unwrap().unwrap()).unwrap(),
+            format!("# keep\r\nb {ka}\n")
+        );
+        assert_eq!(store.remove_lines(&[]).unwrap(), 0);
     }
 }

@@ -42,6 +42,9 @@ pub const DEFAULT_HISTORY: u32 = 2000;
 /// Output kept for a pane tmux has not described yet.
 const MAX_BUFFERED: usize = 1 << 20;
 
+/// At most this many sessions are listed.
+const MAX_SESSIONS: usize = 500;
+
 /// Longest control-mode line accepted; longer lines are dropped.
 const MAX_LINE: usize = 16 << 20;
 
@@ -699,6 +702,12 @@ pub enum Event {
     },
     /// A message for the user (`display-message`, config errors).
     Message(String),
+    /// The server's sessions, for picking one ([`Controller::list_sessions`]),
+    /// sanitised, in tmux's order.
+    Sessions(Vec<String>),
+    /// Other clients were detached from the session
+    /// ([`Controller::detach_others`]): how many.
+    DetachedOthers(usize),
     /// Control mode ended (detached, session killed, server exited).
     Exit {
         /// tmux's reason, if it gave one.
@@ -723,6 +732,15 @@ enum Expect {
     CaptureSaved(PaneId),
     /// Snapshot part 3: cursor and modes ([`PANE_FORMAT`]).
     PaneState(PaneId),
+    /// `list-sessions -F '#{session_name}'`.
+    Sessions,
+    /// `new-session -d -P -F '#{session_name}'`: switch to it.
+    NewSession,
+    /// `display -p '#{client_name}'`: this client, then the others of
+    /// the session.
+    OwnClient,
+    /// `list-clients` of the session; this client's name.
+    Clients(String),
 }
 
 const SERVER_FORMAT: &str = "#{version} #{socket_path}";
@@ -764,6 +782,8 @@ pub struct Controller {
     early: HashMap<PaneId, Vec<u8>>,
     history: u32,
     size: (u16, u16),
+    /// The attached session's name.
+    session: String,
 }
 
 impl fmt::Debug for Controller {
@@ -794,6 +814,7 @@ impl Controller {
             early: HashMap::new(),
             history,
             size: (cols.max(2), rows.max(2)),
+            session: String::new(),
         }
     }
 
@@ -918,6 +939,31 @@ impl Controller {
         self.plain(line);
     }
 
+    /// Ask for the server's sessions; [`Event::Sessions`] answers.
+    pub fn list_sessions(&mut self) {
+        self.command("list-sessions -F '#{session_name}'", Expect::Sessions);
+    }
+
+    /// Attach this client to session `name` instead (exact name, never a
+    /// prefix match).
+    pub fn switch_session(&mut self, name: &str) {
+        self.plain(format!("switch-client -t {}", quote(&format!("={name}"))));
+    }
+
+    /// Start a new session and switch to it.
+    pub fn new_session(&mut self) {
+        self.command("new-session -d -P -F '#{session_name}'", Expect::NewSession);
+    }
+
+    /// Detach every other client of the attached session (so that tmux
+    /// sizes the windows to this one), not those of other sessions as
+    /// `detach-client -a` would. [`Event::DetachedOthers`] answers.
+    pub fn detach_others(&mut self) {
+        if self.attached {
+            self.command("display -p '#{client_name}'", Expect::OwnClient);
+        }
+    }
+
     /// Detach: tmux keeps the session running and ends control mode.
     pub fn detach(&mut self) {
         self.plain("detach-client".into());
@@ -946,6 +992,7 @@ impl Controller {
                 }
             }
             Notification::SessionChanged { name, .. } => {
+                self.session.clone_from(&name);
                 for id in std::mem::take(&mut self.windows).into_keys() {
                     out.push(Event::WindowClosed(id));
                 }
@@ -1173,6 +1220,53 @@ impl Controller {
                 if let Some(s) = self.snapshots.get_mut(&p) {
                     s.saved = if r.ok { r.lines } else { Vec::new() };
                 }
+            }
+            Expect::Sessions => {
+                let names = r
+                    .lines
+                    .iter()
+                    .map(|l| sanitize::single_line(&String::from_utf8_lossy(l)))
+                    .filter(|n| !n.is_empty())
+                    .take(MAX_SESSIONS)
+                    .collect();
+                out.push(Event::Sessions(names));
+            }
+            Expect::NewSession => {
+                let name = r
+                    .lines
+                    .first()
+                    .map(|l| String::from_utf8_lossy(l).into_owned());
+                match name.filter(|n| r.ok && !n.is_empty() && !n.contains(['\n', '\r'])) {
+                    Some(n) => self.switch_session(&n),
+                    None => out.push(Event::CommandFailed {
+                        command: "new-session".into(),
+                        message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    }),
+                }
+            }
+            Expect::OwnClient => {
+                let own = r
+                    .lines
+                    .first()
+                    .map(|l| String::from_utf8_lossy(l).into_owned());
+                if let Some(own) = own.filter(|o| r.ok && !o.is_empty()) {
+                    let line = format!(
+                        "list-clients -t {} -F '#{{client_name}}'",
+                        quote(&format!("={}", self.session))
+                    );
+                    self.command(&line, Expect::Clients(own));
+                }
+            }
+            Expect::Clients(own) => {
+                let mut n = 0;
+                for l in &r.lines {
+                    let c = String::from_utf8_lossy(l).into_owned();
+                    if !c.is_empty() && c != own {
+                        self.plain(format!("detach-client -t {}", quote(&c)));
+                        n += 1;
+                    }
+                }
+                out.push(Event::DetachedOthers(n));
             }
             Expect::PaneState(p) => {
                 let Some(snap) = self.snapshots.remove(&p) else {
@@ -1598,6 +1692,50 @@ mod tests {
         assert_eq!(
             d.as_slice(),
             &b"$ vim\x1b[0m\x1b[?1049h\x1b[H\x1b[2Jvim\x1b[0m\x1b[1;10r\x1b[1;3H\x1b[?25l\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h"[..]
+        );
+    }
+
+    #[test]
+    fn sessions_switch_and_detach_others() {
+        let mut c = Controller::new(80, 24, 0);
+        c.handle(note("%session-changed $1 it's"));
+        c.take_output();
+        // refresh-client, display (server), list-windows.
+        for _ in 0..3 {
+            c.handle(reply(&[]));
+        }
+        c.list_sessions();
+        assert_eq!(c.take_output(), b"list-sessions -F '#{session_name}'\n");
+        assert_eq!(
+            c.handle(reply(&["main", "it's", "x\x1b[2J"])),
+            vec![Event::Sessions(vec![
+                "main".into(),
+                "it's".into(),
+                "x[2J".into()
+            ])]
+        );
+        c.switch_session("main");
+        assert_eq!(c.take_output(), b"switch-client -t '=main'\n");
+        c.handle(reply(&[]));
+        c.new_session();
+        assert_eq!(c.take_output(), b"new-session -d -P -F '#{session_name}'\n");
+        assert!(c.handle(reply(&["3"])).is_empty());
+        assert_eq!(c.take_output(), b"switch-client -t '=3'\n");
+        c.handle(reply(&[]));
+        c.detach_others();
+        assert_eq!(c.take_output(), b"display -p '#{client_name}'\n");
+        assert!(c.handle(reply(&["/dev/pts/1"])).is_empty());
+        assert_eq!(
+            c.take_output(),
+            b"list-clients -t '=it'\\''s' -F '#{client_name}'\n"
+        );
+        assert_eq!(
+            c.handle(reply(&["/dev/pts/1", "/dev/pts/4", "client-77"])),
+            vec![Event::DetachedOthers(2)]
+        );
+        assert_eq!(
+            c.take_output(),
+            b"detach-client -t '/dev/pts/4'\ndetach-client -t 'client-77'\n"
         );
     }
 }

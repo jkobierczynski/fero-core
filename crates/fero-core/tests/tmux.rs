@@ -259,6 +259,60 @@ fn control_mode_attach_type_split_detach_reattach() {
             .await;
         assert_eq!(c.ctrl.windows().len(), 2);
 
+        // A second client on the session; Detach other clients sends it
+        // away and keeps this one.
+        let mut other = Client::open(
+            &session,
+            &format!("{tmux} -S {socket_path} -CC attach -t fero"),
+        )
+        .await;
+        other
+            .until("the other client", |e| matches!(e, Event::Attached { .. }))
+            .await;
+        c.ctrl.detach_others();
+        c.flush().await;
+        let ev = c
+            .until("the others detached", |e| {
+                matches!(e, Event::DetachedOthers(_))
+            })
+            .await;
+        assert!(ev.contains(&Event::DetachedOthers(1)), "{ev:?}");
+        other
+            .until("the other's exit", |e| matches!(e, Event::Exit { .. }))
+            .await;
+
+        // The sessions, a new one, and back.
+        c.ctrl.list_sessions();
+        c.flush().await;
+        let ev = c
+            .until("the sessions", |e| matches!(e, Event::Sessions(_)))
+            .await;
+        assert!(ev.contains(&Event::Sessions(vec!["fero".into()])), "{ev:?}");
+        c.ctrl.new_session();
+        c.flush().await;
+        let ev = c
+            .until(
+                "the new session",
+                |e| matches!(e, Event::Attached { session } if session != "fero"),
+            )
+            .await;
+        assert!(
+            c.ctrl.windows().is_empty() || ev.iter().any(|e| matches!(e, Event::WindowAdded(_)))
+        );
+        c.ctrl.switch_session("fero");
+        c.flush().await;
+        c.until(
+            "back on fero",
+            |e| matches!(e, Event::Attached { session } if session == "fero"),
+        )
+        .await;
+        let mut added = 0;
+        c.until("fero's windows", |e| {
+            added += usize::from(matches!(e, Event::WindowAdded(_)));
+            added == 2
+        })
+        .await;
+
         // Detach: tmux leaves control mode, the session keeps running.
         c.ctrl.detach();
         c.flush().await;

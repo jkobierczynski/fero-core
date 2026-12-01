@@ -153,6 +153,33 @@ pub struct Profile {
     /// ([`Session::accept_x11`](crate::ssh::Session::accept_x11)).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_x11: bool,
+    /// What the connection is for once logged in: a terminal (the
+    /// default) or file transfer only. See [`Kind`].
+    #[serde(default, skip_serializing_if = "Kind::is_terminal")]
+    pub kind: Kind,
+}
+
+/// What a connection opens once logged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Kind {
+    /// A shell in a terminal (or the profile's tmux session).
+    #[default]
+    Terminal,
+    /// File transfer only: no shell is asked for, only SFTP channels (and
+    /// the profile's forwards). For accounts that can only move files
+    /// (`ForceCommand internal-sftp`), as `sftp://` addresses open.
+    Sftp,
+}
+
+impl Kind {
+    /// The default, a terminal.
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+    pub fn is_terminal(&self) -> bool {
+        *self == Self::Terminal
+    }
 }
 
 /// Whether to look host keys up in DNS (SSHFP), as OpenSSH's
@@ -295,6 +322,7 @@ impl Profile {
             update_host_keys: true,
             verify_host_key_dns: VerifyHostKeyDns::No,
             log_session: false,
+            kind: Kind::Terminal,
         }
     }
 
@@ -597,6 +625,22 @@ impl ProfileList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_is_saved_only_when_not_a_terminal() {
+        let mut p = Profile::new("files", "files.example.org", "up");
+        assert!(!toml::to_string(&p).unwrap().contains("kind"));
+        p.kind = Kind::Sftp;
+        let text = toml::to_string(&p).unwrap();
+        assert!(text.contains("kind = \"sftp\""), "{text}");
+        assert_eq!(toml::from_str::<Profile>(&text).unwrap(), p);
+        // A file from before the field: a terminal.
+        let old = text.replace("kind = \"sftp\"\n", "");
+        assert_eq!(
+            toml::from_str::<Profile>(&old).unwrap().kind,
+            Kind::Terminal
+        );
+    }
 
     #[test]
     fn proxy_is_saved_as_its_url_and_checked() {

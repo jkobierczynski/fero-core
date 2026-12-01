@@ -157,6 +157,14 @@ pub struct Profile {
     /// default) or file transfer only. See [`Kind`].
     #[serde(default, skip_serializing_if = "Kind::is_terminal")]
     pub kind: Kind,
+    /// Where the login password comes from instead of the prompt: a
+    /// password manager's command line (1Password's `op`, Bitwarden's
+    /// `bw`, KeePassXC's `keepassxc-cli`, `pass`), of which the first line
+    /// it prints is the password. Empty: ask. fero-core never runs it; the
+    /// application splits it into a program and arguments (no shell), and
+    /// runs it only after the user allowed the line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_command: String,
 }
 
 /// What a connection opens once logged in.
@@ -293,6 +301,10 @@ pub enum ProfileError {
     /// A jump host after the first has a proxy, which would not be used.
     #[error("jump host {0} has a proxy, but only the first jump host is reached through one")]
     ProxyNotFirst(String),
+    /// The password command holds a line break or another control
+    /// character.
+    #[error("the password command must be one line")]
+    InvalidPasswordCommand,
 }
 
 impl Profile {
@@ -323,6 +335,7 @@ impl Profile {
             verify_host_key_dns: VerifyHostKeyDns::No,
             log_session: false,
             kind: Kind::Terminal,
+            password_command: String::new(),
         }
     }
 
@@ -369,6 +382,9 @@ impl Profile {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ProfileError::InvalidTmuxSession);
+        }
+        if self.password_command.chars().any(char::is_control) {
+            return Err(ProfileError::InvalidPasswordCommand);
         }
         if self.jump.len() > MAX_JUMPS {
             return Err(ProfileError::TooManyJumps);
@@ -724,6 +740,21 @@ mod tests {
         let text = toml::to_string(&off).unwrap();
         assert!(text.contains("auto_reconnect = false"), "{text}");
         assert!(!toml::to_string(m).unwrap().contains("auto_reconnect"));
+        assert!(m.password_command.is_empty());
+        assert!(!toml::to_string(m).unwrap().contains("password_command"));
+        let mut cmd = m.clone();
+        cmd.password_command = "bw get password %n".into();
+        let back: ProfileList = toml::from_str(
+            &toml::to_string(&ProfileList {
+                version: 1,
+                profiles: vec![cmd.clone()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.profiles[0].password_command, "bw get password %n");
+        cmd.password_command = "bw get\npassword".into();
+        assert_eq!(cmd.validate(), Err(ProfileError::InvalidPasswordCommand));
     }
 
     #[test]

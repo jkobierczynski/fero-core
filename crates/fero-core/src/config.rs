@@ -524,9 +524,16 @@ impl Profile {
             .then(|| format!("tmux -CC new-session -A -s {name}"))
     }
 
-    /// `user@host` or `user@host:port`, for display.
+    /// `user@host` or `user@host:port`, for display; a serial console's
+    /// port (`COM3`) and `telnet://host` (`:port` when not 23) for those.
     #[must_use]
     pub fn destination(&self) -> String {
+        match self.kind {
+            Kind::Serial => return self.host.trim().to_owned(),
+            Kind::Telnet if self.port == 23 => return format!("telnet://{}", self.host.trim()),
+            Kind::Telnet => return format!("telnet://{}:{}", self.host.trim(), self.port),
+            _ => {}
+        }
         if self.port == 22 {
             format!("{}@{}", self.user.trim(), self.host.trim())
         } else {
@@ -747,6 +754,8 @@ mod tests {
         assert!(!t.kind.is_ssh());
         let back: Profile = toml::from_str(&toml::to_string(&t).unwrap()).unwrap();
         assert_eq!((back.kind, back.port), (Kind::Telnet, 23));
+        assert_eq!(s.destination(), "/dev/ttyUSB0");
+        assert_eq!(t.destination(), "telnet://10.0.0.1");
         // An SSH profile does not write the serial line.
         assert!(
             !toml::to_string(&Profile::new("a", "h", "u"))

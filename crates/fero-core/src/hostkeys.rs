@@ -16,14 +16,20 @@
 //!   recorded key types during negotiation, see
 //!   [`KnownHosts::known_algorithms`].)
 //! - only a host with no recorded key is **unknown**; the application asks
-//!   the user through [`HostKeyPolicy`].
+//!   the user through [`HostKeyPolicy`];
+//! - a host **certificate** is accepted without asking when an
+//!   `@cert-authority` line for the host names its CA and the certificate
+//!   is valid for the host now ([`KnownHosts::check_certificate`]); any
+//!   problem blocks the connection, as in OpenSSH. Certificates are only
+//!   asked for from hosts with such a line.
 
 use std::io;
 use std::sync::Arc;
 
 use data_encoding::BASE64;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::ssh_key::{Algorithm, HashAlg, PublicKey};
+use russh::keys::ssh_key::certificate::CertType;
+use russh::keys::ssh_key::{Algorithm, Certificate, HashAlg, PublicKey};
 use sha1::Sha1;
 
 use crate::traits::{BoxFuture, Storage, StorageKey};
@@ -150,6 +156,127 @@ impl KnownHosts {
         algs
     }
 
+    /// Whether an `@cert-authority` line matches `host` on `port`: then
+    /// host certificates are asked for.
+    #[must_use]
+    pub fn has_authority(&self, host: &str, port: u16) -> bool {
+        self.authorities(host, port).next().is_some()
+    }
+
+    fn authorities<'a>(&'a self, host: &str, port: u16) -> impl Iterator<Item = &'a PublicKey> {
+        let name = host_name(host, port);
+        self.entries
+            .iter()
+            .filter(move |e| e.marker == Marker::CertAuthority && hosts_match(&e.hosts, &name))
+            .map(|e| &e.key)
+    }
+
+    fn is_revoked(&self, key: &russh::keys::ssh_key::public::KeyData) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.marker == Marker::Revoked && e.key.key_data() == key)
+    }
+
+    /// Check a host certificate `host` presented on `port`, at `now`
+    /// (seconds since 1970), as OpenSSH does: a host certificate, no
+    /// critical options, signed by a CA an `@cert-authority` line names for
+    /// this host (the CA's signature verifying), neither CA nor certified
+    /// key `@revoked`, valid now, and `host` among its principals (exactly;
+    /// a certificate without principals is refused). `allow_rsa_sha2`: RSA
+    /// CA keys allowed, with SHA-2 signatures only.
+    ///
+    /// # Errors
+    /// What is wrong with it, as a sentence part ("has expired").
+    pub fn check_certificate(
+        &self,
+        host: &str,
+        port: u16,
+        cert: &Certificate,
+        now: u64,
+        allow_rsa_sha2: bool,
+    ) -> Result<(), String> {
+        if cert.cert_type() != CertType::Host {
+            return Err("is a user certificate, not a host certificate".into());
+        }
+        if !cert.critical_options().is_empty() {
+            return Err("has critical options, which host certificates cannot have".into());
+        }
+        let ca = cert.signature_key();
+        match ca.algorithm() {
+            Algorithm::Ed25519 | Algorithm::Ecdsa { .. } => {}
+            Algorithm::Rsa { .. } if allow_rsa_sha2 => {
+                if cert.signature().algorithm().as_str() == "ssh-rsa" {
+                    return Err("is signed with SHA-1 (ssh-rsa)".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "is signed by a {} CA key, which is not allowed",
+                    other.as_str()
+                ));
+            }
+        }
+        if !self.authorities(host, port).any(|k| k.key_data() == ca) {
+            return Err(format!(
+                "is signed by a CA ({}) that known_hosts does not trust for this host",
+                ca.fingerprint(HashAlg::Sha256)
+            ));
+        }
+        if self.is_revoked(ca) {
+            return Err("is signed by a revoked CA".into());
+        }
+        if self.is_revoked(cert.public_key()) {
+            return Err("certifies a revoked key".into());
+        }
+        if cert.verify_signature().is_err() {
+            return Err("has a CA signature that does not verify".into());
+        }
+        if now < cert.valid_after() {
+            return Err("is not valid yet".into());
+        }
+        if now >= cert.valid_before() {
+            return Err("has expired".into());
+        }
+        let host = host.to_ascii_lowercase();
+        if cert.valid_principals().is_empty() {
+            return Err("names no host (no principals)".into());
+        }
+        if !cert
+            .valid_principals()
+            .iter()
+            .any(|p| p.to_ascii_lowercase() == host)
+        {
+            return Err(format!("is not for {host}"));
+        }
+        Ok(())
+    }
+
+    /// Whether `key` is marked `@revoked`.
+    #[must_use]
+    pub fn is_revoked_key(&self, key: &PublicKey) -> bool {
+        self.is_revoked(key.key_data())
+    }
+
+    /// The keys recorded for `host` on `port`, when every line recording
+    /// them names this host alone (hashed, or one plain name without
+    /// wildcards): only such lines may be rewritten by an update. `None`
+    /// otherwise.
+    #[must_use]
+    pub fn exclusive_keys(&self, host: &str, port: u16) -> Option<Vec<PublicKey>> {
+        let name = host_name(host, port);
+        let mut keys = Vec::new();
+        for e in &self.entries {
+            if e.marker != Marker::None || !hosts_match(&e.hosts, &name) {
+                continue;
+            }
+            if !is_exclusive(&e.hosts, &name) {
+                return None;
+            }
+            keys.push(e.key.clone());
+        }
+        Some(keys)
+    }
+
     fn recorded<'a>(&'a self, host: &str, port: u16) -> impl Iterator<Item = &'a PublicKey> {
         let name = host_name(host, port);
         self.entries
@@ -214,6 +341,14 @@ fn hosts_match(hosts: &Hosts, name: &str) -> bool {
             }
             matched
         }
+    }
+}
+
+/// Whether a line's hosts are `name` alone.
+fn is_exclusive(hosts: &Hosts, name: &str) -> bool {
+    match hosts {
+        Hosts::Hashed { .. } => true,
+        Hosts::Patterns(p) => p.len() == 1 && p[0] == name,
     }
 }
 
@@ -311,6 +446,47 @@ impl KnownHostsStore {
         ))
     }
 
+    /// Apply what [`Session::host_key_update`](crate::ssh::Session::host_key_update)
+    /// found: remove the lines of the keys the server no longer has (only
+    /// lines naming this host alone), then append the new keys. Other
+    /// lines, comments included, are kept as they are.
+    ///
+    /// # Errors
+    /// Storage cannot be read or written, or a key cannot be encoded.
+    pub fn apply_update(&self, update: &crate::ssh::HostKeyUpdate) -> io::Result<()> {
+        let data = self
+            .storage
+            .read(&StorageKey::KnownHosts)?
+            .unwrap_or_default();
+        let name = host_name(&update.host, update.port);
+        let mut out = String::new();
+        for line in String::from_utf8_lossy(&data).lines() {
+            let drop = parse_line(line.trim()).is_some_and(|e| {
+                e.marker == Marker::None
+                    && hosts_match(&e.hosts, &name)
+                    && is_exclusive(&e.hosts, &name)
+                    && update
+                        .removed
+                        .iter()
+                        .any(|k| k.key_data() == e.key.key_data())
+            });
+            if !drop {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        for key in &update.added {
+            out.push_str(&format_entry(
+                &update.host,
+                update.port,
+                key,
+                self.hash_new_entries,
+            )?);
+            out.push('\n');
+        }
+        self.storage.write(&StorageKey::KnownHosts, out.as_bytes())
+    }
+
     /// Append `key` for `host`/`port`. Existing lines are kept unchanged.
     pub fn add(&self, host: &str, port: u16, key: &PublicKey) -> io::Result<()> {
         let mut data = self
@@ -328,6 +504,7 @@ impl KnownHostsStore {
 
 /// Details of an unknown host key, shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnknownHostKey {
     /// Host as given by the caller.
     pub host: String,
@@ -337,6 +514,22 @@ pub struct UnknownHostKey {
     pub algorithm: String,
     /// SHA-256 fingerprint (`SHA256:…`).
     pub fingerprint: String,
+    /// The key itself (for an SSHFP check, say).
+    pub key: PublicKey,
+}
+
+impl UnknownHostKey {
+    /// The details of `key`, presented by `host` on `port`.
+    #[must_use]
+    pub fn new(host: &str, port: u16, key: &PublicKey) -> Self {
+        Self {
+            host: host.to_owned(),
+            port,
+            algorithm: key.algorithm().as_str().to_owned(),
+            fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+            key: key.clone(),
+        }
+    }
 }
 
 /// Decides about host keys that are not recorded yet.

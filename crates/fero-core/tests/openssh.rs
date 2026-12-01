@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use fero_core::Error;
 use fero_core::hostkeys::{KnownHostsStore, RejectUnknown};
-use fero_core::ssh::{AlgorithmPolicy, AuthMethod, AuthResult, ChannelEvent, PtyRequest, Session};
+use fero_core::ssh::{
+    AlgorithmPolicy, AuthMethod, AuthResult, ChannelEvent, ChannelOptions, PtyRequest, Session,
+};
 use fero_core::term::{Terminal, TerminalSettings};
 use fero_core::traits::{MemoryStorage, Storage, StorageKey};
-use support::{CountingPolicy, Sshd, SshdOptions, TcpConnector, block_on};
+use support::{CountingPolicy, HostCert, Sshd, SshdOptions, TcpConnector, block_on};
 
 fn known_hosts_text(s: &MemoryStorage) -> String {
     String::from_utf8(s.read(&StorageKey::KnownHosts).unwrap().unwrap_or_default()).unwrap()
@@ -465,6 +467,42 @@ fn rsa_host_key_needs_opt_in() {
 }
 
 #[test]
+fn legacy_algorithms_reach_an_old_server_only_when_switched_on() {
+    // A server with nothing newer than ECDH-NIST, AES-CTR and plain HMAC.
+    let Some(sshd) = Sshd::start(SshdOptions {
+        extra_config: "KexAlgorithms ecdh-sha2-nistp256\nCiphers aes128-ctr\nMACs hmac-sha2-256\n",
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    block_on(async {
+        let r = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(Arc::new(MemoryStorage::new())),
+            Arc::new(CountingPolicy::new(true)),
+        )
+        .await;
+        assert!(r.is_err(), "connected with legacy algorithms off");
+
+        let s = Session::connect(
+            &sshd.options_with(AlgorithmPolicy::default().with_legacy(true)),
+            &TcpConnector,
+            KnownHostsStore::new(Arc::new(MemoryStorage::new())),
+            Arc::new(CountingPolicy::new(true)),
+        )
+        .await
+        .unwrap();
+        let n = s.negotiated().unwrap();
+        assert_eq!(
+            n.legacy(),
+            ["ecdh-sha2-nistp256", "aes128-ctr", "hmac-sha2-256"]
+        );
+        s.disconnect().await.unwrap();
+    });
+}
+
+#[test]
 fn rsa_user_key_needs_opt_in() {
     let Some(sshd) = Sshd::start(SshdOptions {
         user_key: "rsa",
@@ -673,5 +711,407 @@ fn agent_forwarding_reaches_the_application_only_when_accepted() {
             .await
             .unwrap();
         read_until(&mut plain, &mut t2, |l| l.iter().any(|x| x == "SOCKEND")).await;
+    });
+}
+
+/// An X program on the server that connects to `$DISPLAY`, sends a
+/// connection setup with `cookie`, and prints what came back.
+const X_CLIENT: &str = r#"python3 -c '
+import os, socket, struct, sys
+d = os.environ.get("DISPLAY", "")
+print("DISPLAY=" + d)
+if not d:
+    sys.exit(0)
+n = int(d.rsplit(":", 1)[1].split(".")[0])
+s = socket.create_connection(("127.0.0.1", 6000 + n))
+name, data = b"MIT-MAGIC-COOKIE-1", bytes.fromhex(sys.argv[1])
+pad = lambda b: b + bytes(-len(b) % 4)
+s.sendall(b"l\0" + struct.pack("<HHHH", 11, 0, len(name), len(data)) + b"\0\0" + pad(name) + pad(data))
+print("GOT=" + s.recv(16).decode())
+' "#;
+
+#[test]
+fn x11_channels_reach_the_application_only_when_accepted() {
+    let Some(sshd) = Sshd::start(SshdOptions {
+        extra_config: "X11Forwarding yes\nX11UseLocalhost yes\nX11DisplayOffset 60\n",
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    let cookie = [0x5a_u8; 16];
+    let x11 = || {
+        ChannelOptions::default().with_x11(Some(fero_core::ssh::X11Request::mit_cookie(&cookie, 0)))
+    };
+    let command = format!("{X_CLIENT} {}", "5a".repeat(16));
+    block_on(async {
+        // Asked for but not accepted: the program's connection fails.
+        let s = sshd.connect_authenticated().await;
+        let out = s.open_session(Some(&command), None, &x11()).await.unwrap();
+        let out = collect(out).await;
+        // An sshd that cannot forward X11 sets no DISPLAY: Windows'
+        // OpenSSH has no X11, macOS's has no xauth to set the cookie with.
+        if out.lines().any(|l| l == "DISPLAY=") {
+            eprintln!("skipped: this sshd does not forward X11 (no DISPLAY)");
+            return;
+        }
+        assert!(out.contains("DISPLAY=localhost:6"), "{out}");
+        // At a line's start: a traceback quotes the program's source,
+        // which holds the text too.
+        assert!(!out.lines().any(|l| l.starts_with("GOT=")), "{out}");
+
+        // Accepted: the setup arrives as sent, with the cookie.
+        let s = sshd.connect_authenticated().await;
+        let mut displays = s.accept_x11();
+        let ch = s.open_session(Some(&command), None, &x11()).await.unwrap();
+        let served = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut c = displays.recv().await.unwrap();
+            let mut setup = [0u8; 48];
+            c.stream.read_exact(&mut setup).await.unwrap();
+            c.stream.write_all(b"hello-x").await.unwrap();
+            c.stream.flush().await.unwrap();
+            setup
+        });
+        let out = collect(ch).await;
+        assert!(out.contains("GOT=hello-x"), "{out}");
+        let setup = served.await.unwrap();
+        assert_eq!(&setup[12..30], b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(&setup[32..48], &cookie);
+
+        // Not asked for: no DISPLAY.
+        let ch = s
+            .open_session(
+                Some("echo DISPLAY=$DISPLAY."),
+                None,
+                &ChannelOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(collect(ch).await.contains("DISPLAY=."));
+    });
+}
+
+async fn collect(mut ch: fero_core::ssh::Channel) -> String {
+    let mut out = Vec::new();
+    while let Some(e) = ch.next_event().await {
+        match e {
+            ChannelEvent::Data(d) | ChannelEvent::ExtendedData { data: d, .. } => out.extend(d),
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn cert_sshd(principals: &'static str, validity: &'static str) -> Option<Sshd> {
+    Sshd::start(SshdOptions {
+        host_cert: Some(HostCert {
+            principals,
+            validity,
+        }),
+        ..SshdOptions::default()
+    })
+}
+
+/// Connect with `known_hosts` as the database; returns the result, how
+/// often the user was asked, and the database afterwards.
+async fn connect_with(sshd: &Sshd, known_hosts: String) -> (Result<Session, Error>, usize, String) {
+    let storage = Arc::new(MemoryStorage::new());
+    storage
+        .write(&StorageKey::KnownHosts, known_hosts.as_bytes())
+        .unwrap();
+    let policy = Arc::new(CountingPolicy::new(true));
+    let r = Session::connect(
+        &sshd.options(),
+        &TcpConnector,
+        KnownHostsStore::new(storage.clone()).hash_new_entries(false),
+        policy.clone(),
+    )
+    .await;
+    (r, policy.asked(), known_hosts_text(&storage))
+}
+
+#[test]
+fn host_certificates_from_a_trusted_ca_are_accepted_without_asking() {
+    let Some(sshd) = cert_sshd("127.0.0.1,host.example", "-5m:+1h") else {
+        return;
+    };
+    let ca = sshd.ca_pub.clone().unwrap();
+    let port = sshd.port;
+    block_on(async {
+        // Trusted for this host: accepted, nothing asked or recorded.
+        let lines = format!("@cert-authority [127.0.0.1]:{port},*.example {ca}\n");
+        let (r, asked, after) = connect_with(&sshd, lines.clone()).await;
+        let s = r.unwrap();
+        assert_eq!(asked, 0);
+        assert_eq!(after, lines);
+        let info = s.host_certificate().unwrap();
+        assert_eq!(info.key_id, "test-host");
+        assert!(info.ca_fingerprint.starts_with("SHA256:"));
+        s.disconnect().await.unwrap();
+
+        // A CA for other hosts only: no certificate is asked for, the plain
+        // key is unknown and the user is asked.
+        let (r, asked, _) = connect_with(&sshd, format!("@cert-authority *.example {ca}\n")).await;
+        assert!(r.unwrap().host_certificate().is_none());
+        assert_eq!(asked, 1);
+
+        // Another CA for this host: refused.
+        let other = sshd.host_pub.clone();
+        let (r, asked, _) = connect_with(
+            &sshd,
+            format!("@cert-authority [127.0.0.1]:{port} {other}\n"),
+        )
+        .await;
+        let e = r.err().unwrap();
+        assert!(
+            e.to_string().contains("that known_hosts does not trust"),
+            "{e}"
+        );
+        assert_eq!(asked, 0);
+
+        // The CA revoked: refused.
+        let (r, _, _) = connect_with(
+            &sshd,
+            format!("@cert-authority [127.0.0.1]:{port} {ca}\n@revoked * {ca}\n"),
+        )
+        .await;
+        assert!(r.err().unwrap().to_string().contains("revoked CA"));
+    });
+}
+
+#[test]
+fn host_certificates_for_other_names_or_times_are_refused() {
+    for (principals, validity, reason) in [
+        ("other.example", "-5m:+1h", "is not for 127.0.0.1"),
+        ("127.0.0.1", "-2d:-1d", "has expired"),
+        ("127.0.0.1", "+1d:+2d", "is not valid yet"),
+    ] {
+        let Some(sshd) = cert_sshd(principals, validity) else {
+            return;
+        };
+        let ca = sshd.ca_pub.clone().unwrap();
+        let port = sshd.port;
+        block_on(async {
+            let (r, asked, _) =
+                connect_with(&sshd, format!("@cert-authority [127.0.0.1]:{port} {ca}\n")).await;
+            let e = r.err().unwrap();
+            assert!(
+                matches!(e, Error::HostCertificateRejected { .. })
+                    && e.to_string().contains(reason),
+                "{principals} {validity}: {e}"
+            );
+            assert_eq!(asked, 0);
+        });
+    }
+}
+
+#[test]
+fn update_host_keys_adds_proven_keys_and_drops_stale_ones() {
+    let Some(sshd) = Sshd::start(SshdOptions {
+        second_host_key: Some("ecdsa"),
+        ..SshdOptions::default()
+    }) else {
+        return;
+    };
+    let port = sshd.port;
+    let host = sshd.host_pub.clone();
+    let host2 = sshd.host2_pub.clone().unwrap();
+    let key = |line: &str| russh::keys::PublicKey::from_openssh(line).unwrap();
+    let stale = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILD9CB+QQtrtJGxuJaZJjWP21wnWGjzGRxrLaBL1cDMV";
+    block_on(async {
+        let name = format!("[127.0.0.1]:{port}");
+        let storage = Arc::new(MemoryStorage::new());
+        let start = format!("# mine\n{name} {host}\n{name} {stale}\nother.example {stale}\n");
+        storage
+            .write(&StorageKey::KnownHosts, start.as_bytes())
+            .unwrap();
+        let store = KnownHostsStore::new(storage.clone()).hash_new_entries(false);
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            store.clone(),
+            Arc::new(CountingPolicy::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(sshd.user_key())
+                .await
+                .unwrap()
+                .is_success()
+        );
+        let u = s
+            .host_key_update(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("an update");
+        assert_eq!(u.added.len(), 1);
+        assert_eq!(u.added[0].key_data(), key(&host2).key_data());
+        assert_eq!(u.removed.len(), 1);
+        assert_eq!(u.removed[0].key_data(), key(stale).key_data());
+        store.apply_update(&u).unwrap();
+        let after = known_hosts_text(&storage);
+        assert!(
+            after.starts_with(&format!("# mine\n{name} {host}\nother.example {stale}\n")),
+            "{after}"
+        );
+        assert!(
+            after.contains(&format!(
+                "{name} {}",
+                host2.split(' ').take(2).collect::<Vec<_>>().join(" ")
+            )),
+            "{after}"
+        );
+        assert!(!after.contains(&format!("{name} {stale}")));
+        // Now nothing is left to change.
+        s.disconnect().await.unwrap();
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            store.clone(),
+            Arc::new(CountingPolicy::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(sshd.user_key())
+                .await
+                .unwrap()
+                .is_success()
+        );
+        assert_eq!(
+            s.host_key_update(Duration::from_secs(5)).await.unwrap(),
+            None
+        );
+
+        // A line shared with other names: no update.
+        let storage = Arc::new(MemoryStorage::new());
+        let shared = format!("{name},alias.example {host}\n");
+        storage
+            .write(&StorageKey::KnownHosts, shared.as_bytes())
+            .unwrap();
+        let store = KnownHostsStore::new(storage.clone()).hash_new_entries(false);
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            store,
+            Arc::new(CountingPolicy::new(false)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            s.authenticate_key(sshd.user_key())
+                .await
+                .unwrap()
+                .is_success()
+        );
+        assert_eq!(
+            s.host_key_update(Duration::from_secs(5)).await.unwrap(),
+            None
+        );
+        assert_eq!(known_hosts_text(&storage), shared);
+    });
+}
+
+/// A FIDO security key behind an agent, as `ssh-agent` with a YubiKey
+/// would be: the agent lists an `sk-ssh-ed25519@openssh.com` key and signs
+/// the way an authenticator does (over SHA-256("ssh:"), the flags, the
+/// counter and SHA-256 of the data). Played here by an Ed25519 key.
+#[cfg(unix)]
+#[test]
+fn security_keys_log_in_through_the_agent() {
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::ssh_key::public::{KeyData, SkEd25519};
+    use russh::keys::ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey, Signature};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    let ed = Ed25519Keypair::from_seed(&[7; 32]);
+    let sk = PublicKey::new(
+        KeyData::SkEd25519(SkEd25519::new(ed.public, "ssh:")),
+        "a security key",
+    );
+    let authorized = sshd.dir.0.join("authorized_keys");
+    let mut lines = std::fs::read_to_string(&authorized).unwrap();
+    lines.push_str(&format!("{}\n", sk.to_openssh().unwrap()));
+    std::fs::write(&authorized, lines).unwrap();
+    let blob = sk.to_bytes().unwrap();
+
+    let sock = sshd.dir.0.join("sk-agent.sock");
+    block_on(async move {
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let serve_blob = blob.clone();
+        let device = PrivateKey::from(ed);
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut counter = 0u32;
+            loop {
+                let mut len = [0u8; 4];
+                if s.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut m = vec![0u8; u32::from_be_bytes(len) as usize];
+                s.read_exact(&mut m).await.unwrap();
+                let string = |out: &mut Vec<u8>, b: &[u8]| {
+                    out.extend((b.len() as u32).to_be_bytes());
+                    out.extend(b);
+                };
+                let mut reply = Vec::new();
+                match m[0] {
+                    11 => {
+                        reply.push(12);
+                        reply.extend(1u32.to_be_bytes());
+                        string(&mut reply, &serve_blob);
+                        string(&mut reply, b"sk");
+                    }
+                    13 => {
+                        let n = u32::from_be_bytes(m[1..5].try_into().unwrap()) as usize;
+                        assert_eq!(&m[5..5 + n], serve_blob.as_slice());
+                        let dl = u32::from_be_bytes(m[5 + n..9 + n].try_into().unwrap()) as usize;
+                        let data = &m[9 + n..9 + n + dl];
+                        counter += 1;
+                        // What the authenticator signs.
+                        let mut signed = HashAlg::Sha256.digest(b"ssh:");
+                        signed.push(0x01); // user present
+                        signed.extend(counter.to_be_bytes());
+                        signed.extend(HashAlg::Sha256.digest(data));
+                        let sig: Signature = russh::keys::signature::Signer::sign(&device, &signed);
+                        let mut raw = sig.as_bytes().to_vec();
+                        raw.push(0x01);
+                        raw.extend(counter.to_be_bytes());
+                        let sig = Signature::new(Algorithm::SkEd25519, raw).unwrap();
+                        // As OpenSSH's agent does: algorithm, signature, flags, counter.
+                        let mut body = Vec::new();
+                        string(&mut body, b"sk-ssh-ed25519@openssh.com");
+                        string(&mut body, &sig.as_bytes()[..64]);
+                        body.push(0x01);
+                        body.extend(counter.to_be_bytes());
+                        reply.push(14);
+                        string(&mut reply, &body);
+                    }
+                    _ => reply.push(5),
+                }
+                let mut out = (reply.len() as u32).to_be_bytes().to_vec();
+                out.extend(reply);
+                s.write_all(&out).await.unwrap();
+            }
+        });
+        let mut s = Session::connect(
+            &sshd.options(),
+            &TcpConnector,
+            KnownHostsStore::new(sshd.trusted_storage()),
+            Arc::new(RejectUnknown),
+        )
+        .await
+        .unwrap();
+        let r = s.authenticate_agent(&UnixAgent(sock)).await.unwrap();
+        assert!(r.is_success(), "{r:?}\n{}", sshd.log());
+        let out = s.exec("echo via-security-key").await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            "via-security-key"
+        );
     });
 }

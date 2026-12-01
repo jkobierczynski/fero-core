@@ -43,7 +43,43 @@ const CLIENT_ID: &str = concat!("SSH-2.0-FeroCore_", env!("CARGO_PKG_VERSION"));
 pub struct AlgorithmPolicy {
     /// Allow RSA host keys and user keys with SHA-2 signatures.
     pub allow_rsa_sha2: bool,
+    /// Also offer the older algorithms of [`LEGACY_ALGORITHMS`], after the
+    /// modern ones: for switches and appliances that have nothing newer.
+    /// Still no SHA-1, CBC, DSA or `ssh-rsa`.
+    pub legacy: bool,
 }
+
+/// What [`AlgorithmPolicy::legacy`] adds: ECDH over the NIST curves,
+/// Diffie-Hellman groups 14 (SHA-256), 16 and 18, AES-CTR, and plain
+/// (encrypt-and-MAC) HMAC-SHA2.
+pub const LEGACY_ALGORITHMS: &[&str] = &[
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
+    "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512",
+    "diffie-hellman-group14-sha256",
+    "aes256-ctr",
+    "aes128-ctr",
+    "hmac-sha2-512",
+    "hmac-sha2-256",
+];
+
+/// Whether `name` (a key exchange, cipher or MAC) is one only the legacy
+/// switch offers.
+#[must_use]
+pub fn is_legacy(name: &str) -> bool {
+    LEGACY_ALGORITHMS.contains(&name)
+}
+
+const LEGACY_KEX: &[kex::Name] = &[
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_G16_SHA512,
+    kex::DH_G18_SHA512,
+    kex::DH_G14_SHA256,
+];
 
 impl AlgorithmPolicy {
     /// Enable or disable RSA with SHA-2 signatures.
@@ -53,12 +89,27 @@ impl AlgorithmPolicy {
         self
     }
 
+    /// Offer the older algorithms too (see [`AlgorithmPolicy::legacy`]).
+    #[must_use]
+    pub fn with_legacy(mut self, legacy: bool) -> Self {
+        self.legacy = legacy;
+        self
+    }
+
     fn allows_key(&self, alg: &Algorithm) -> bool {
         match alg {
             Algorithm::Ed25519 | Algorithm::Ecdsa { .. } => true,
             Algorithm::Rsa { hash } => self.allow_rsa_sha2 && hash.is_some(),
             _ => false,
         }
+    }
+
+    /// Keys the user may log in with: the host key algorithms, and FIDO
+    /// security keys (`sk-ssh-ed25519@openssh.com`,
+    /// `sk-ecdsa-sha2-nistp256@openssh.com`), which only an agent can sign
+    /// with (the authenticator holds the private key).
+    fn allows_user_key(&self, alg: &Algorithm) -> bool {
+        matches!(alg, Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256) || self.allows_key(alg)
     }
 
     /// Host key algorithms in preference order. Algorithms already recorded
@@ -97,26 +148,35 @@ impl AlgorithmPolicy {
     }
 
     pub(crate) fn preferred(&self, known: &[Algorithm]) -> Preferred {
+        let mut kex = vec![
+            kex::MLKEM768X25519_SHA256,
+            kex::CURVE25519,
+            kex::CURVE25519_PRE_RFC_8731,
+        ];
+        let mut cipher = vec![
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_128_GCM,
+        ];
+        // Only used with non-AEAD ciphers: encrypt-then-MAC SHA-2 first.
+        let mut mac = vec![mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM];
+        if self.legacy {
+            kex.extend_from_slice(LEGACY_KEX);
+            cipher.extend([cipher::AES_256_CTR, cipher::AES_128_CTR]);
+            mac.extend([mac::HMAC_SHA512, mac::HMAC_SHA256]);
+        }
+        // Not algorithms, and last: signal RFC 8308 extensions and strict
+        // KEX (the Terrapin countermeasure).
+        kex.extend([
+            kex::EXTENSION_SUPPORT_AS_CLIENT,
+            kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        ]);
         Preferred {
-            kex: Cow::Owned(vec![
-                kex::MLKEM768X25519_SHA256,
-                kex::CURVE25519,
-                kex::CURVE25519_PRE_RFC_8731,
-                // Not algorithms: signal RFC 8308 extensions and strict KEX
-                // (the Terrapin countermeasure).
-                kex::EXTENSION_SUPPORT_AS_CLIENT,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-            ]),
+            kex: Cow::Owned(kex),
             host_key_certificates: Cow::Owned(Vec::new()),
             key: Cow::Owned(self.host_key_algorithms(known)),
-            cipher: Cow::Owned(vec![
-                cipher::CHACHA20_POLY1305,
-                cipher::AES_256_GCM,
-                cipher::AES_128_GCM,
-            ]),
-            // Only used with non-AEAD ciphers, which are not offered; kept
-            // to encrypt-then-MAC SHA-2 in case that ever changes.
-            mac: Cow::Owned(vec![mac::HMAC_SHA512_ETM, mac::HMAC_SHA256_ETM]),
+            cipher: Cow::Owned(cipher),
+            mac: Cow::Owned(mac),
             compression: Cow::Owned(vec![compression::NONE]),
         }
     }
@@ -325,6 +385,21 @@ pub struct Negotiated {
     pub host_key: String,
     /// Cipher, for example `chacha20-poly1305@openssh.com`.
     pub cipher: String,
+    /// MAC from client to server; `none` for AEAD ciphers, whose own tag
+    /// authenticates (russh reports their MAC so).
+    pub mac: String,
+}
+
+impl Negotiated {
+    /// The older algorithms in use, those only the legacy switch offers.
+    #[must_use]
+    pub fn legacy(&self) -> Vec<&str> {
+        [&self.kex, &self.cipher, &self.mac]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|n| is_legacy(n))
+            .collect()
+    }
 }
 
 /// Shared between the russh handler and the [`Session`].
@@ -339,7 +414,154 @@ struct Shared {
     end: Option<SessionEnd>,
     /// Where the server's agent channels go; `None`: they are refused.
     agent_forward: Option<tokio::sync::mpsc::Sender<BoxedAgentStream>>,
+    /// Where the server's X11 channels go; `None`: they are refused.
+    x11_forward: Option<tokio::sync::mpsc::Sender<X11Connection>>,
+    /// The host proved itself with a certificate.
+    host_certificate: Option<HostCertificateInfo>,
+    /// The plain host key the server proved itself with.
+    used_key: Option<PublicKey>,
+    /// The host keys the server listed after the login
+    /// (`hostkeys-00@openssh.com`), not yet proven.
+    announced: Option<Vec<PublicKey>>,
 }
+
+/// What the server's list of host keys would change in `known_hosts`
+/// (OpenSSH's `UpdateHostKeys`), from [`Session::host_key_update`]. The
+/// added keys are proven: the server signed with each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostKeyUpdate {
+    /// Host as connected to.
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Keys the server has that `known_hosts` does not record.
+    pub added: Vec<PublicKey>,
+    /// Keys `known_hosts` records that the server no longer has.
+    pub removed: Vec<PublicKey>,
+}
+
+impl HostKeyUpdate {
+    /// An update for `host` on `port` (an application that checked one
+    /// passed on by another process, say).
+    #[must_use]
+    pub fn new(host: &str, port: u16, added: Vec<PublicKey>, removed: Vec<PublicKey>) -> Self {
+        Self {
+            host: host.to_owned(),
+            port,
+            added,
+            removed,
+        }
+    }
+}
+
+/// Most host keys of a server considered at once.
+const MAX_ANNOUNCED: usize = 16;
+
+/// The host certificate a connection was accepted with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostCertificateInfo {
+    /// SHA-256 fingerprint of the CA key.
+    pub ca_fingerprint: String,
+    /// The certificate's key ID (sanitised).
+    pub key_id: String,
+    /// Valid until (seconds since 1970; `u64::MAX`: forever).
+    pub valid_before: u64,
+}
+
+/// What to ask for on a new session channel, before its shell or command
+/// starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChannelOptions {
+    /// Ask the server to forward the agent (`auth-agent-req@openssh.com`).
+    pub forward_agent: bool,
+    /// Ask the server to forward X11 (`x11-req`).
+    pub x11: Option<X11Request>,
+}
+
+impl ChannelOptions {
+    /// Ask for agent forwarding.
+    #[must_use]
+    pub fn with_agent(mut self, forward_agent: bool) -> Self {
+        self.forward_agent = forward_agent;
+        self
+    }
+
+    /// Ask for X11 forwarding.
+    #[must_use]
+    pub fn with_x11(mut self, x11: Option<X11Request>) -> Self {
+        self.x11 = x11;
+        self
+    }
+}
+
+/// An `x11-req`: the authorisation the server hands X programs. Give the
+/// server a made-up cookie, not the real one, and check and swap it on each
+/// connection (OpenSSH does the same).
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct X11Request {
+    /// The authorisation protocol, normally `MIT-MAGIC-COOKIE-1`.
+    pub protocol: String,
+    /// The cookie, in hex.
+    pub cookie_hex: String,
+    /// The screen number.
+    pub screen: u32,
+}
+
+impl X11Request {
+    /// An `MIT-MAGIC-COOKIE-1` request with `cookie`.
+    #[must_use]
+    pub fn mit_cookie(cookie: &[u8], screen: u32) -> Self {
+        use std::fmt::Write as _;
+        let mut cookie_hex = String::with_capacity(cookie.len() * 2);
+        for b in cookie {
+            let _ = write!(cookie_hex, "{b:02x}");
+        }
+        Self {
+            protocol: "MIT-MAGIC-COOKIE-1".to_owned(),
+            cookie_hex,
+            screen,
+        }
+    }
+}
+
+impl std::fmt::Debug for X11Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Request")
+            .field("protocol", &self.protocol)
+            .field("screen", &self.screen)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A connection an X program on the server made to the forwarded display.
+/// It starts with the program's connection setup, which carries the cookie
+/// of the [`X11Request`]: check it before passing anything on.
+#[non_exhaustive]
+pub struct X11Connection {
+    /// Where the server says it came from (sanitised server text).
+    pub originator_address: String,
+    /// Its port.
+    pub originator_port: u32,
+    /// The connection.
+    pub stream: BoxedStream,
+}
+
+impl std::fmt::Debug for X11Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Connection")
+            .field("originator_address", &self.originator_address)
+            .field("originator_port", &self.originator_port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many of the server's X11 channels may wait for the application;
+/// more are refused.
+const X11_QUEUE: usize = 16;
 
 /// A channel the server opened to the forwarded agent
 /// (`auth-agent@openssh.com`): the agent protocol, as from a client.
@@ -423,6 +645,8 @@ struct Handler {
     policy: Arc<dyn HostKeyPolicy>,
     algorithms: AlgorithmPolicy,
     shared: Arc<Mutex<Shared>>,
+    /// Woken when the server lists its host keys.
+    announced: Arc<tokio::sync::Notify>,
 }
 
 impl client::Handler for Handler {
@@ -434,8 +658,35 @@ impl client::Handler for Handler {
     ) -> Result<bool> {
         let key = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
-            PublicKeyOrCertificate::Certificate(_) => {
-                return Err(Error::HostCertificateUnsupported);
+            PublicKeyOrCertificate::Certificate(cert) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                return match self.known_hosts.load()?.check_certificate(
+                    &self.host,
+                    self.port,
+                    cert,
+                    now,
+                    self.algorithms.allow_rsa_sha2,
+                ) {
+                    Ok(()) => {
+                        if let Ok(mut s) = self.shared.lock() {
+                            s.host_certificate = Some(HostCertificateInfo {
+                                ca_fingerprint: cert
+                                    .signature_key()
+                                    .fingerprint(HashAlg::Sha256)
+                                    .to_string(),
+                                key_id: crate::sanitize::single_line(cert.key_id()),
+                                valid_before: cert.valid_before(),
+                            });
+                        }
+                        Ok(true)
+                    }
+                    Err(reason) => Err(Error::HostCertificateRejected {
+                        host: host_name(&self.host, self.port),
+                        reason,
+                    }),
+                };
             }
         };
         let name = host_name(&self.host, self.port);
@@ -449,6 +700,9 @@ impl client::Handler for Handler {
         if !allowed {
             return Err(Error::AlgorithmNotAllowed(alg.to_string()));
         }
+        if let Ok(mut s) = self.shared.lock() {
+            s.used_key = Some(key.clone());
+        }
         match self.known_hosts.load()?.check(&self.host, self.port, key) {
             HostKeyStatus::Known => Ok(true),
             HostKeyStatus::Revoked => Err(Error::HostKeyRevoked {
@@ -461,12 +715,7 @@ impl client::Handler for Handler {
                 expected: recorded.iter().map(fingerprint).collect(),
             }),
             HostKeyStatus::Unknown => {
-                let info = UnknownHostKey {
-                    host: self.host.clone(),
-                    port: self.port,
-                    algorithm: alg.to_string(),
-                    fingerprint: fp.clone(),
-                };
+                let info = UnknownHostKey::new(&self.host, self.port, key);
                 if self.policy.confirm_unknown(&info).await {
                     self.known_hosts.add(&self.host, self.port, key)?;
                     Ok(true)
@@ -480,6 +729,21 @@ impl client::Handler for Handler {
         }
     }
 
+    async fn openssh_ext_host_keys_announced(
+        &mut self,
+        keys: Vec<PublicKey>,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        if let Ok(mut s) = self.shared.lock() {
+            // Once per connection, a bounded number.
+            if s.announced.is_none() {
+                s.announced = Some(keys.into_iter().take(MAX_ANNOUNCED).collect());
+            }
+        }
+        self.announced.notify_waiters();
+        Ok(())
+    }
+
     async fn kex_done(
         &mut self,
         _shared_secret: Option<&[u8]>,
@@ -491,6 +755,7 @@ impl client::Handler for Handler {
                 kex: names.kex.as_ref().to_owned(),
                 host_key: names.key.to_string(),
                 cipher: names.cipher.as_ref().to_owned(),
+                mac: names.client_mac.as_ref().to_owned(),
             });
         }
         Ok(())
@@ -588,6 +853,33 @@ impl client::Handler for Handler {
         permit.send(Box::new(channel.into_stream()));
         Ok(())
     }
+
+    /// Refused unless the application accepts X11 channels (russh would
+    /// accept them by default).
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<()> {
+        let sender = self.shared.lock().ok().and_then(|s| s.x11_forward.clone());
+        let permit = sender.as_ref().and_then(|s| s.try_reserve().ok());
+        let Some(permit) = permit else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        permit.send(X11Connection {
+            originator_address: crate::sanitize::single_line(originator_address),
+            originator_port,
+            stream: Box::new(channel.into_stream()),
+        });
+        Ok(())
+    }
 }
 
 /// A connection the server accepted for a [`RemoteForward`]. Connect it to
@@ -670,6 +962,11 @@ pub struct Session {
     /// The jump host this connection runs through; kept open as long as
     /// this session exists.
     via: Option<Arc<Session>>,
+    host: String,
+    port: u16,
+    known_hosts: KnownHostsStore,
+    /// Woken when the server lists its host keys.
+    announced: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for Session {
@@ -731,25 +1028,31 @@ impl Session {
         policy: Arc<dyn HostKeyPolicy>,
         via: Option<Arc<Session>>,
     ) -> Result<Self> {
-        let known = known_hosts
-            .load()?
-            .known_algorithms(&options.host, options.port);
+        let db = known_hosts.load()?;
+        let known = db.known_algorithms(&options.host, options.port);
+        let mut preferred = options.algorithms.preferred(&known);
+        if db.has_authority(&options.host, options.port) {
+            // Host certificates of the allowed key types, before plain keys.
+            preferred.host_key_certificates = preferred.key.clone();
+        }
         let config = client::Config {
             client_id: SshId::Standard(Cow::Borrowed(CLIENT_ID)),
-            preferred: options.algorithms.preferred(&known),
+            preferred,
             keepalive_interval: options.keepalive_interval,
             keepalive_max: options.keepalive_max.max(1),
             nodelay: true,
             ..Default::default()
         };
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let announced = Arc::new(tokio::sync::Notify::new());
         let handler = Handler {
             host: options.host.clone(),
             port: options.port,
-            known_hosts,
+            known_hosts: known_hosts.clone(),
             policy,
             algorithms: options.algorithms.clone(),
             shared: shared.clone(),
+            announced: announced.clone(),
         };
         let handle = client::connect_stream(Arc::new(config), stream, handler).await?;
         Ok(Self {
@@ -759,6 +1062,10 @@ impl Session {
             shared,
             name: host_name(&options.host, options.port),
             via,
+            host: options.host.clone(),
+            port: options.port,
+            known_hosts,
+            announced,
         })
     }
 
@@ -900,6 +1207,97 @@ impl Session {
         self.shared.lock().ok().and_then(|s| s.banner.clone())
     }
 
+    /// What the server's own list of its host keys (sent after the login,
+    /// as OpenSSH's sshd does) would change in `known_hosts`, waiting up to
+    /// `wait` for the list. Keys new to `known_hosts` are proven first (the
+    /// server signs with each). `None` when nothing would change, or when
+    /// no update applies: the server sent no list (in time), proving
+    /// failed, the host proved itself with a certificate, the list lacks the
+    /// key the server used, or `known_hosts` records the host on lines
+    /// shared with other names (patterns, several names), as in OpenSSH.
+    /// Only keys of allowed algorithms count. Apply it with
+    /// [`KnownHostsStore::apply_update`](crate::hostkeys::KnownHostsStore::apply_update).
+    ///
+    /// # Errors
+    /// `known_hosts` cannot be read.
+    pub async fn host_key_update(&self, wait: Duration) -> Result<Option<HostKeyUpdate>> {
+        let announced = {
+            let listed = || self.shared.lock().ok().and_then(|s| s.announced.clone());
+            match listed() {
+                Some(k) => k,
+                None => {
+                    let notified = self.announced.notified();
+                    // It may have come in between.
+                    if let Some(k) = listed() {
+                        k
+                    } else {
+                        let _ = tokio::time::timeout(wait, notified).await;
+                        match listed() {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        }
+                    }
+                }
+            }
+        };
+        let (used, certified) = match self.shared.lock() {
+            Ok(s) => (s.used_key.clone(), s.host_certificate.is_some()),
+            Err(_) => return Ok(None),
+        };
+        let Some(used) = used else { return Ok(None) };
+        if certified {
+            return Ok(None);
+        }
+        let policy = &self.algorithms;
+        let announced: Vec<PublicKey> = announced
+            .into_iter()
+            .filter(|k| match k.algorithm() {
+                Algorithm::Rsa { .. } => policy.allow_rsa_sha2,
+                ref a => policy.allows_key(a),
+            })
+            .collect();
+        if !announced.iter().any(|k| k.key_data() == used.key_data()) {
+            return Ok(None);
+        }
+        let db = self.known_hosts.load()?;
+        let Some(recorded) = db.exclusive_keys(&self.host, self.port) else {
+            return Ok(None);
+        };
+        let added: Vec<PublicKey> = announced
+            .iter()
+            .filter(|k| {
+                !recorded.iter().any(|r| r.key_data() == k.key_data()) && !db.is_revoked_key(k)
+            })
+            .cloned()
+            .collect();
+        let removed: Vec<PublicKey> = recorded
+            .iter()
+            .filter(|r| !announced.iter().any(|k| k.key_data() == r.key_data()))
+            .cloned()
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            return Ok(None);
+        }
+        if !added.is_empty() && self.handle.hostkeys_prove(added.clone()).await.is_err() {
+            return Ok(None);
+        }
+        Ok(Some(HostKeyUpdate {
+            host: self.host.clone(),
+            port: self.port,
+            added,
+            removed,
+        }))
+    }
+
+    /// The host certificate the server was accepted with, if it showed one.
+    #[must_use]
+    pub fn host_certificate(&self) -> Option<HostCertificateInfo> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.host_certificate.clone())
+    }
+
     /// Algorithms negotiated in the latest key exchange.
     #[must_use]
     pub fn negotiated(&self) -> Option<Negotiated> {
@@ -948,7 +1346,7 @@ impl Session {
                     None => Ok(Some(HashAlg::Sha512)),
                 }
             }
-            a if self.algorithms.allows_key(a) => Ok(None),
+            a if self.algorithms.allows_user_key(a) => Ok(None),
             a => Err(Error::AlgorithmNotAllowed(a.to_string())),
         }
     }
@@ -1078,15 +1476,62 @@ impl Session {
     /// channels are refused until [`accept_agent_forwarding`](Self::accept_agent_forwarding)
     /// is called.
     pub async fn open_shell_with(&self, pty: &PtyRequest, forward_agent: bool) -> Result<Channel> {
+        self.open_session(
+            None,
+            Some(pty),
+            &ChannelOptions::default().with_agent(forward_agent),
+        )
+        .await
+    }
+
+    /// Open a session channel: ask for what `options` names, then a PTY if
+    /// given, then start `command`, or the user's shell without one.
+    /// Forwarding requests ask for no answer (as OpenSSH's agent request):
+    /// a server that does not forward just never opens such a channel. The
+    /// server's agent and X11 channels are refused until
+    /// [`accept_agent_forwarding`](Self::accept_agent_forwarding) and
+    /// [`accept_x11`](Self::accept_x11) are called.
+    pub async fn open_session(
+        &self,
+        command: Option<&str>,
+        pty: Option<&PtyRequest>,
+        options: &ChannelOptions,
+    ) -> Result<Channel> {
         let channel = self.handle.channel_open_session().await?;
-        if forward_agent {
-            // No answer is asked for: a server that does not forward
-            // agents just never opens a channel.
+        if options.forward_agent {
             channel.agent_forward(false).await?;
         }
-        pty.request(&channel).await?;
-        channel.request_shell(true).await?;
+        if let Some(x) = &options.x11 {
+            channel
+                .request_x11(
+                    false,
+                    false,
+                    x.protocol.as_str(),
+                    x.cookie_hex.as_str(),
+                    x.screen,
+                )
+                .await?;
+        }
+        if let Some(pty) = pty {
+            pty.request(&channel).await?;
+        }
+        match command {
+            Some(c) => channel.exec(true, c).await?,
+            None => channel.request_shell(true).await?,
+        }
         Ok(Channel::new(channel))
+    }
+
+    /// Accept the server's X11 channels from now on, as
+    /// [`accept_agent_forwarding`](Self::accept_agent_forwarding) does for
+    /// agent channels. Each [`X11Connection`] carries the cookie of the
+    /// [`X11Request`] in its first bytes: check it.
+    pub fn accept_x11(&self) -> tokio::sync::mpsc::Receiver<X11Connection> {
+        let (tx, rx) = tokio::sync::mpsc::channel(X11_QUEUE);
+        if let Ok(mut s) = self.shared.lock() {
+            s.x11_forward = Some(tx);
+        }
+        rx
     }
 
     /// Accept the server's agent channels from now on: each one comes out
@@ -1126,15 +1571,12 @@ impl Session {
         pty: Option<&PtyRequest>,
         forward_agent: bool,
     ) -> Result<Channel> {
-        let channel = self.handle.channel_open_session().await?;
-        if forward_agent {
-            channel.agent_forward(false).await?;
-        }
-        if let Some(pty) = pty {
-            pty.request(&channel).await?;
-        }
-        channel.exec(true, command).await?;
-        Ok(Channel::new(channel))
+        self.open_session(
+            Some(command),
+            pty,
+            &ChannelOptions::default().with_agent(forward_agent),
+        )
+        .await
     }
 
     /// Run `command` without a PTY and collect its output.
@@ -1481,6 +1923,38 @@ mod tests {
         );
         assert!(!p.key.iter().any(|a| matches!(a, Algorithm::Rsa { .. })));
         assert_eq!(names(&p.compression), vec!["none"]);
+    }
+
+    #[test]
+    fn legacy_comes_after_the_modern_set_and_still_bans_the_broken() {
+        let p = AlgorithmPolicy::default().with_legacy(true).preferred(&[]);
+        let kex = names(&p.kex);
+        assert_eq!(kex[0], "mlkem768x25519-sha256");
+        let first_old = kex.iter().position(|k| k.starts_with("ecdh-sha2")).unwrap();
+        assert!(first_old > kex.iter().position(|k| *k == "curve25519-sha256").unwrap());
+        // The extension markers stay last.
+        assert_eq!(kex[kex.len() - 1], "kex-strict-c-v00@openssh.com");
+        let all: Vec<&str> = [names(&p.kex), names(&p.cipher), names(&p.mac)].concat();
+        for n in &all {
+            assert!(
+                !(n.contains("sha1") || n.contains("cbc") || n.contains("dss") || *n == "ssh-rsa"),
+                "{n}"
+            );
+        }
+        assert_eq!(names(&p.cipher)[0], "chacha20-poly1305@openssh.com");
+        assert!(names(&p.cipher).contains(&"aes128-ctr"));
+        for n in LEGACY_ALGORITHMS {
+            assert!(all.contains(n), "{n} offered");
+            assert!(is_legacy(n));
+        }
+        assert!(!is_legacy("curve25519-sha256") && !is_legacy("aes256-gcm@openssh.com"));
+        let n = Negotiated {
+            kex: "ecdh-sha2-nistp256".into(),
+            host_key: "ssh-ed25519".into(),
+            cipher: "aes128-ctr".into(),
+            mac: "hmac-sha2-256-etm@openssh.com".into(),
+        };
+        assert_eq!(n.legacy(), ["ecdh-sha2-nistp256", "aes128-ctr"]);
     }
 
     #[test]

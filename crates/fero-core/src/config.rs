@@ -87,6 +87,11 @@ pub struct Profile {
     /// default; `ssh-rsa` with SHA-1 is never allowed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_rsa_sha2: bool,
+    /// Also offer older algorithms (ECDH over NIST curves, DH groups 14/16/18,
+    /// AES-CTR, plain HMAC-SHA2) for servers with nothing newer. Off by
+    /// default; still no SHA-1, CBC or DSA.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_algorithms: bool,
     /// Keepalive interval in seconds; 0 turns keepalives off.
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u32,
@@ -119,6 +124,17 @@ pub struct Profile {
     /// shell exits or the server ends the session). On by default.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub auto_reconnect: bool,
+    /// Keep `known_hosts` up to date with the host keys the server lists
+    /// after the login (OpenSSH's `UpdateHostKeys`): new keys once the
+    /// server proved it holds them, and keys it no longer has removed. See
+    /// [`Session::host_key_update`](crate::ssh::Session::host_key_update).
+    /// On by default, as in OpenSSH.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub update_host_keys: bool,
+    /// Look the host key up in DNS (SSHFP records, OpenSSH's
+    /// `VerifyHostKeyDNS`). See [`crate::sshfp`]. Off by default.
+    #[serde(default, skip_serializing_if = "VerifyHostKeyDns::is_no")]
+    pub verify_host_key_dns: VerifyHostKeyDns,
     /// Keep a log of the session's terminal output from the moment it
     /// connects. Where and how is up to the application. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +146,34 @@ pub struct Profile {
     /// what is answered on them is up to the application.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_agent: bool,
+    /// Forward X11 to the local display (`ForwardX11`): X programs started
+    /// on the server show here, and can see what other X programs here
+    /// show and type. Off by default. fero-core only accepts the server's
+    /// X11 channels when the application asks for them
+    /// ([`Session::accept_x11`](crate::ssh::Session::accept_x11)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_x11: bool,
+}
+
+/// Whether to look host keys up in DNS (SSHFP), as OpenSSH's
+/// `VerifyHostKeyDNS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyHostKeyDns {
+    /// Do not look.
+    #[default]
+    No,
+    /// Look, and show what DNS says when asking about an unknown key.
+    Ask,
+    /// Look; a match DNSSEC validated is trusted without asking for a key
+    /// not yet known. Anything else is shown when asking.
+    Yes,
+}
+
+impl VerifyHostKeyDns {
+    fn is_no(&self) -> bool {
+        *self == Self::No
+    }
 }
 
 fn yes() -> bool {
@@ -238,6 +282,7 @@ impl Profile {
             user: user.into(),
             auth: AuthPreference::Agent,
             allow_rsa_sha2: false,
+            legacy_algorithms: false,
             keepalive_secs: default_keepalive(),
             tmux_session: String::new(),
             jump: Vec::new(),
@@ -245,7 +290,10 @@ impl Profile {
             proxy_command: Vec::new(),
             forwards: Vec::new(),
             forward_agent: false,
+            forward_x11: false,
             auto_reconnect: true,
+            update_host_keys: true,
+            verify_host_key_dns: VerifyHostKeyDns::No,
             log_session: false,
         }
     }
@@ -364,7 +412,11 @@ impl Profile {
     #[must_use]
     pub fn connect_options(&self) -> ConnectOptions {
         let mut o = ConnectOptions::new(self.host.trim(), self.port, self.user.trim())
-            .with_algorithms(AlgorithmPolicy::default().with_rsa_sha2(self.allow_rsa_sha2));
+            .with_algorithms(
+                AlgorithmPolicy::default()
+                    .with_rsa_sha2(self.allow_rsa_sha2)
+                    .with_legacy(self.legacy_algorithms),
+            );
         o.keepalive_interval =
             (self.keepalive_secs > 0).then(|| Duration::from_secs(u64::from(self.keepalive_secs)));
         o

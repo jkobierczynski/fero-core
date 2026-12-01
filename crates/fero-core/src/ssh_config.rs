@@ -64,6 +64,16 @@ pub struct HostConfig {
     pub proxy: Option<Proxy>,
     /// `ForwardAgent`.
     pub forward_agent: Option<bool>,
+    /// `ForwardX11`.
+    pub forward_x11: Option<bool>,
+    /// `UpdateHostKeys` (`ask` counts as yes).
+    pub update_host_keys: Option<bool>,
+    /// `VerifyHostKeyDNS`.
+    pub verify_host_key_dns: Option<crate::config::VerifyHostKeyDns>,
+    /// Per `KexAlgorithms`, `Ciphers` and `MACs` (the first of each, as in
+    /// OpenSSH): whether it names an algorithm only the legacy switch
+    /// offers (with or without `+` or `^`).
+    pub legacy_algorithms: [Option<bool>; 3],
     /// `CertificateFile`, as written.
     pub certificate_files: Vec<String>,
     /// `IdentitiesOnly`.
@@ -700,6 +710,37 @@ fn apply(
                 cfg.identity_agent = args.into_iter().next();
             }
             "forwardagent" if cfg.forward_agent.is_none() => cfg.forward_agent = flag(&args),
+            "forwardx11" if cfg.forward_x11.is_none() => cfg.forward_x11 = flag(&args),
+            "verifyhostkeydns" if cfg.verify_host_key_dns.is_none() => {
+                use crate::config::VerifyHostKeyDns as V;
+                cfg.verify_host_key_dns = match args.first().map(|a| a.to_ascii_lowercase()) {
+                    Some(a) if a == "ask" => Some(V::Ask),
+                    _ => flag(&args).map(|on| if on { V::Yes } else { V::No }),
+                };
+            }
+            "updatehostkeys" if cfg.update_host_keys.is_none() => {
+                cfg.update_host_keys = match args.first().map(|a| a.to_ascii_lowercase()) {
+                    Some(a) if a == "ask" => Some(true),
+                    _ => flag(&args),
+                };
+            }
+            "kexalgorithms" | "ciphers" | "macs" => {
+                let i = match keyword.as_str() {
+                    "kexalgorithms" => 0,
+                    "ciphers" => 1,
+                    _ => 2,
+                };
+                if cfg.legacy_algorithms[i].is_none() {
+                    // `-list` only removes.
+                    cfg.legacy_algorithms[i] = args.first().map(|list| {
+                        !list.starts_with('-')
+                            && list
+                                .trim_start_matches(['+', '^'])
+                                .split(',')
+                                .any(crate::ssh::is_legacy)
+                    });
+                }
+            }
             "tag" if cfg.tag.is_none() => cfg.tag = args.into_iter().next(),
             "localforward" | "remoteforward" | "dynamicforward" => {
                 let kind = match keyword.as_str() {
@@ -1042,6 +1083,10 @@ pub fn profile_for(
         p.keepalive_secs = s;
     }
     p.forward_agent = cfg.forward_agent == Some(true);
+    p.forward_x11 = cfg.forward_x11 == Some(true);
+    p.update_host_keys = cfg.update_host_keys != Some(false);
+    p.verify_host_key_dns = cfg.verify_host_key_dns.unwrap_or_default();
+    p.legacy_algorithms = cfg.legacy_algorithms.contains(&Some(true));
     let mut blocked = None;
     match &cfg.proxy {
         Some(Proxy::Jump(hops)) => {

@@ -1298,6 +1298,18 @@ impl Session {
             .and_then(|s| s.host_certificate.clone())
     }
 
+    /// The host key the server was accepted with (`None` before the key
+    /// exchange, or when it proved itself with a host certificate; see
+    /// [`Self::host_certificate`]).
+    #[must_use]
+    pub fn host_key(&self) -> Option<PublicKey> {
+        let s = self.shared.lock().ok()?;
+        if s.host_certificate.is_some() {
+            return None;
+        }
+        s.used_key.clone()
+    }
+
     /// Algorithms negotiated in the latest key exchange.
     #[must_use]
     pub fn negotiated(&self) -> Option<Negotiated> {

@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::forward::{Forward, ForwardError, MAX_FORWARDS};
+use crate::serial::LineSettings;
 use crate::ssh::{AlgorithmPolicy, ConnectOptions};
 
 /// How a profile authenticates first. If that fails and the server offers
@@ -165,6 +166,11 @@ pub struct Profile {
     /// runs it only after the user allowed the line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password_command: String,
+    /// How the serial line is set up, for a [`Kind::Serial`] profile
+    /// (whose port is in [`Profile::host`]). Written like
+    /// `115200,8N1,rtscts`; see [`crate::serial`].
+    #[serde(default, skip_serializing_if = "LineSettings::is_default")]
+    pub serial: LineSettings,
 }
 
 /// What a connection opens once logged in.
@@ -179,6 +185,15 @@ pub enum Kind {
     /// the profile's forwards). For accounts that can only move files
     /// (`ForceCommand internal-sftp`), as `sftp://` addresses open.
     Sftp,
+    /// A terminal on a serial port, not SSH: [`Profile::host`] is the
+    /// port (`COM3`, `/dev/ttyUSB0`) and [`Profile::serial`] the line.
+    /// The SSH fields are not used.
+    Serial,
+    /// A Telnet terminal (RFC 854), not SSH, for old network gear and
+    /// console servers: [`Profile::host`] and [`Profile::port`] (23 by
+    /// default). Nothing is encrypted; the application should say so.
+    /// The other SSH fields are not used.
+    Telnet,
 }
 
 impl Kind {
@@ -187,6 +202,13 @@ impl Kind {
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
     pub fn is_terminal(&self) -> bool {
         *self == Self::Terminal
+    }
+
+    /// Whether the connection is SSH (a terminal or SFTP), so the SSH
+    /// fields apply.
+    #[must_use]
+    pub fn is_ssh(self) -> bool {
+        matches!(self, Self::Terminal | Self::Sftp)
     }
 }
 
@@ -305,6 +327,9 @@ pub enum ProfileError {
     /// character.
     #[error("the password command must be one line")]
     InvalidPasswordCommand,
+    /// A serial profile's port is not `COM1`..`COM256` or a `/dev/` path.
+    #[error("the serial port must be COM1 to COM256 or a /dev/ path")]
+    InvalidSerialPort,
 }
 
 impl Profile {
@@ -336,7 +361,33 @@ impl Profile {
             log_session: false,
             kind: Kind::Terminal,
             password_command: String::new(),
+            serial: LineSettings::default(),
         }
+    }
+
+    /// A serial console profile: `port` (`COM3`, `/dev/ttyUSB0`) with
+    /// `settings`.
+    #[must_use]
+    pub fn serial(
+        name: impl Into<String>,
+        port: impl Into<String>,
+        settings: LineSettings,
+    ) -> Self {
+        let mut p = Self::new(name, port, "");
+        p.kind = Kind::Serial;
+        p.serial = settings;
+        p.auto_reconnect = false;
+        p
+    }
+
+    /// A Telnet profile for `host` on `port` (usually 23).
+    #[must_use]
+    pub fn telnet(name: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        let mut p = Self::new(name, host, "");
+        p.kind = Kind::Telnet;
+        p.port = port;
+        p.auto_reconnect = false;
+        p
     }
 
     /// A random 128-bit identifier as 32 hex digits.
@@ -355,6 +406,37 @@ impl Profile {
     /// # Errors
     /// The first problem found.
     pub fn validate(&self) -> Result<(), ProfileError> {
+        match self.kind {
+            Kind::Serial => {
+                return if self.host.trim().is_empty() {
+                    Err(ProfileError::EmptyHost)
+                } else if crate::serial::valid_port(&self.host) {
+                    Ok(())
+                } else {
+                    Err(ProfileError::InvalidSerialPort)
+                };
+            }
+            Kind::Telnet => {
+                let host = self.host.trim();
+                if host.is_empty() {
+                    return Err(ProfileError::EmptyHost);
+                }
+                if host.starts_with('-')
+                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(ProfileError::InvalidHost);
+                }
+                if self.user.chars().any(char::is_control) {
+                    return Err(ProfileError::InvalidUser);
+                }
+                return if self.port == 0 {
+                    Err(ProfileError::InvalidPort)
+                } else {
+                    Ok(())
+                };
+            }
+            Kind::Terminal | Kind::Sftp => {}
+        }
         let host = self.host.trim();
         if host.is_empty() {
             return Err(ProfileError::EmptyHost);
@@ -641,6 +723,37 @@ impl ProfileList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_and_telnet_profiles() {
+        let s = Profile::serial(
+            "switch",
+            "/dev/ttyUSB0",
+            crate::serial::LineSettings::parse("115200").unwrap(),
+        );
+        assert_eq!(s.validate(), Ok(()));
+        let text = toml::to_string(&s).unwrap();
+        assert!(text.contains("kind = \"serial\""), "{text}");
+        assert!(text.contains("serial = \"115200,8N1,none\""), "{text}");
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back.serial.speed, 115_200);
+        assert_eq!(back.kind, Kind::Serial);
+        let mut bad = s.clone();
+        bad.host = "/etc/passwd".into();
+        assert_eq!(bad.validate(), Err(ProfileError::InvalidSerialPort));
+
+        let t = Profile::telnet("router", "10.0.0.1", 23);
+        assert_eq!(t.validate(), Ok(()), "no user needed");
+        assert!(!t.kind.is_ssh());
+        let back: Profile = toml::from_str(&toml::to_string(&t).unwrap()).unwrap();
+        assert_eq!((back.kind, back.port), (Kind::Telnet, 23));
+        // An SSH profile does not write the serial line.
+        assert!(
+            !toml::to_string(&Profile::new("a", "h", "u"))
+                .unwrap()
+                .contains("serial")
+        );
+    }
 
     #[test]
     fn kind_is_saved_only_when_not_a_terminal() {

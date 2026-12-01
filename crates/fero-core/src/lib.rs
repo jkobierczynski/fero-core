@@ -25,6 +25,7 @@ pub mod forward;
 pub mod hostkeys;
 pub mod proxy;
 pub mod sanitize;
+pub mod serial;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;

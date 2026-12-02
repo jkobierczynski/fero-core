@@ -146,10 +146,15 @@ pub fn join_line(owner: Option<&str>, session: Option<&str>, can_type: bool) -> 
         .unwrap_or_default();
     match owner.and_then(account_name) {
         None => format!("tmux -CC attach-session -E -f {flags}{target}"),
+        // A socket that is still private (the share was refused, or
+        // stopped) says so, rather than tmux's bare "Permission denied".
         Some(owner) => format!(
-            "sh -c 'FEROSSH_SHARE={SHARE_DIR_PREFIX}{owner}; if {}; then \
-             tmux -S \"$FEROSSH_SHARE/default\" -CC attach-session -E -f {flags}{target}; \
-             else echo \"FeroShell: {owner} is not sharing a tmux session on this host.\"; fi'",
+            "sh -c 'FEROSSH_SHARE={SHARE_DIR_PREFIX}{owner}; if ! {}; then \
+             echo \"FeroShell: {owner} is not sharing a tmux session on this host.\"; \
+             elif [ ! -w \"$FEROSSH_SHARE/default\" ]; then \
+             echo \"FeroShell: {owner} has not opened a shared session to other accounts \
+             (the share was refused or stopped; ask them to share it with your account).\"; \
+             else tmux -S \"$FEROSSH_SHARE/default\" -CC attach-session -E -f {flags}{target}; fi'",
             share_dir_ok(&owner)
         ),
     }
@@ -369,10 +374,11 @@ mod tests {
             "tmux -CC attach-session -E -f ignore-size"
         );
         let l = join_line(Some("alice"), Some("a b"), false);
-        assert!(l.starts_with("sh -c 'FEROSSH_SHARE=/tmp/ferossh-share-alice; if [ -n "));
+        assert!(l.starts_with("sh -c 'FEROSSH_SHARE=/tmp/ferossh-share-alice; if ! [ -n "));
         assert!(l.ends_with("fi'"));
         assert!(l.contains("-user alice -perm 711"));
-        assert!(l.contains("-CC attach-session -E -f read-only,ignore-size -t =a_b;"));
+        assert!(l.contains("-CC attach-session -E -f read-only,ignore-size -t =a_b; fi'"));
+        assert!(l.contains("elif [ ! -w \"$FEROSSH_SHARE/default\" ]"));
         // Only the sh -c wrapper's own quotes: nothing can close it early.
         assert_eq!(l.matches('\'').count(), 2);
         assert_eq!(

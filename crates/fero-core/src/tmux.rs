@@ -34,6 +34,7 @@ use std::fmt;
 use crate::sanitize;
 
 pub mod saved;
+pub mod share;
 
 /// The `refresh-client -B` subscription that follows the session's saved
 /// layout (the same name FeroSSH uses).
@@ -777,6 +778,15 @@ pub enum Event {
         /// Its value (sanitised).
         value: Option<String>,
     },
+    /// tmux did not let an account in ([`Controller::open_share`]).
+    ShareRefused {
+        /// The account.
+        account: String,
+        /// tmux's reason (sanitised).
+        message: String,
+    },
+    /// Stop sharing is done ([`Controller::stop_sharing`]).
+    Unshared(share::Unshared),
     /// Control mode ended (detached, session killed, server exited).
     Exit {
         /// tmux's reason, if it gave one.
@@ -826,6 +836,27 @@ enum Expect {
     /// Nothing to do with the reply, not even an error (for commands
     /// older tmux may not know).
     Quiet,
+    /// `server-access -r|-w` for this account.
+    ShareAdd(String),
+    /// `server-access -l`, to take everyone else off.
+    ShareList,
+    /// `server-access -l` again, to check they are off.
+    ShareCheck,
+    /// `list-clients` of the session with `#{client_readonly}`.
+    Watchers,
+    /// `detach-client` of a read-only client.
+    WatcherOff,
+}
+
+/// Stop sharing, as its replies come in.
+#[derive(Debug, Default)]
+struct Unsharing {
+    access: Option<share::Access>,
+    listed: Option<bool>,
+    detaching: usize,
+    detached: usize,
+    missed: usize,
+    owner: String,
 }
 
 const SERVER_FORMAT: &str = "#{version} #{socket_path}";
@@ -884,6 +915,10 @@ pub struct Controller {
     /// Sizes given to single windows ([`Controller::resize_window`]),
     /// sent again on every attach.
     window_sizes: BTreeMap<WindowId, (u16, u16)>,
+    /// tmux's version and socket path, once known ([`Event::Server`]).
+    server: Option<(String, String)>,
+    /// Stop sharing under way.
+    unsharing: Option<Unsharing>,
 }
 
 impl fmt::Debug for Controller {
@@ -916,6 +951,127 @@ impl Controller {
             size: (cols.max(2), rows.max(2)),
             session: String::new(),
             window_sizes: BTreeMap::new(),
+            server: None,
+            unsharing: None,
+        }
+    }
+
+    /// The server's socket path, once tmux said it ([`Event::Server`]).
+    #[must_use]
+    pub fn socket(&self) -> Option<&str> {
+        self.server.as_ref().map(|(_, s)| s.as_str())
+    }
+
+    /// Session > tmux > Share this session, for other accounts, once
+    /// attached to this account's shared server ([`share::share_line`])
+    /// and its version is known: lets `accounts` connect, read-only
+    /// unless `can_type`, and opens the socket (tmux turns away every
+    /// account not on its list). Refuses, leaving the session private,
+    /// when the server is not the shared one or tmux cannot keep the
+    /// promise. On success, the socket path. Accounts tmux does not let
+    /// in come back as [`Event::ShareRefused`].
+    ///
+    /// # Errors
+    ///
+    /// Why the session stays private.
+    pub fn open_share(
+        &mut self,
+        accounts: &[String],
+        can_type: bool,
+    ) -> Result<String, share::Refused> {
+        let Some((version, socket)) = self.server.clone() else {
+            return Err(share::Refused::NotShareServer);
+        };
+        if !share::is_share_socket(&socket) {
+            return Err(share::Refused::NotShareServer);
+        }
+        let (major, minor) = share::ACCESS_LIST_VERSION;
+        if !at_least(&version, major, minor) {
+            return Err(share::Refused::NoAccessList(version));
+        }
+        let (major, minor) = share::READ_ONLY_VERSION;
+        let release = version.starts_with(|c: char| c.is_ascii_digit());
+        if !can_type && !(release && at_least(&version, major, minor)) {
+            return Err(share::Refused::NotReadOnly(version));
+        }
+        let accounts: Vec<String> = accounts
+            .iter()
+            .filter_map(|a| share::account_name(a))
+            .collect();
+        if accounts.is_empty() {
+            return Err(share::Refused::NoAccounts);
+        }
+        let access = if can_type { "-w" } else { "-r" };
+        for account in accounts {
+            // One command adds the account with its mode (-a would let it
+            // in writable first, until the mode followed).
+            self.command(
+                &format!("server-access {access} {}", quote(&account)),
+                Expect::ShareAdd(account.clone()),
+            );
+        }
+        self.command(
+            &format!("run-shell {}", quote(&format!("chmod 666 {socket}"))),
+            Expect::Quiet,
+        );
+        Ok(socket)
+    }
+
+    /// Session > tmux > Stop sharing: takes every other account off the
+    /// server's access list (which detaches them), makes its socket
+    /// private again, and detaches the session's read-only clients.
+    /// [`Event::Unshared`] says how it went. `false` (nothing sent) when
+    /// not attached or a Stop sharing is still under way.
+    pub fn stop_sharing(&mut self) -> bool {
+        if !self.attached || self.unsharing.is_some() {
+            return false;
+        }
+        let mut u = Unsharing::default();
+        match self
+            .server
+            .as_ref()
+            .map(|(_, s)| (share::share_owner(s), s.clone()))
+        {
+            Some((Some(owner), socket)) => {
+                u.owner = owner;
+                // tmux does not say whether a shell command worked; who
+                // may connect is what it enforces, and that is checked.
+                self.command(
+                    &format!("run-shell {}", quote(&format!("chmod 600 {socket}"))),
+                    Expect::Quiet,
+                );
+                self.command("server-access -l", Expect::ShareList);
+            }
+            Some((None, _)) => u.access = Some(share::Access::Private),
+            None => u.access = Some(share::Access::Unknown),
+        }
+        self.unsharing = Some(u);
+        let line = format!(
+            "list-clients -t {} -F '#{{client_name}} #{{client_readonly}}'",
+            quote(&format!("={}", self.session))
+        );
+        self.command(&line, Expect::Watchers);
+        true
+    }
+
+    /// Stop sharing is done once access and watchers both are.
+    fn unshare_done(&mut self, out: &mut Vec<Event>) {
+        let done = matches!(
+            &self.unsharing,
+            Some(Unsharing {
+                access: Some(_),
+                listed: Some(_),
+                detaching: 0,
+                ..
+            })
+        );
+        if done && let Some(u) = self.unsharing.take() {
+            out.push(Event::Unshared(share::Unshared {
+                access: u.access.unwrap_or(share::Access::Unknown),
+                listed: u.listed.unwrap_or(false),
+                detached: u.detached,
+                missed: u.missed,
+            }));
         }
     }
 
@@ -1117,6 +1273,12 @@ impl Controller {
         if self.attached {
             self.command("display -p '#{client_name}'", Expect::OwnClient);
         }
+    }
+
+    /// Forget `pane`'s scrollback in tmux too (else a new capture, after
+    /// a resize or attaching again, brings it back).
+    pub fn clear_history(&mut self, pane: PaneId) {
+        self.plain(format!("clear-history -t {pane}"));
     }
 
     /// Detach: tmux keeps the session running and ends control mode.
@@ -1378,13 +1540,86 @@ impl Controller {
                 if let Some(line) = r.lines.first() {
                     let s = String::from_utf8_lossy(line);
                     let (version, socket) = s.split_once(' ').unwrap_or((&s, ""));
-                    out.push(Event::Server {
-                        version: sanitize::single_line(version),
-                        socket: sanitize::single_line(socket),
-                    });
+                    let version = sanitize::single_line(version);
+                    let socket = sanitize::single_line(socket);
+                    self.server = Some((version.clone(), socket.clone()));
+                    out.push(Event::Server { version, socket });
                 }
             }
             Expect::Quiet => {}
+            Expect::ShareAdd(account) => {
+                if !r.ok {
+                    out.push(Event::ShareRefused {
+                        account,
+                        message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    });
+                }
+            }
+            Expect::ShareList => {
+                if r.ok {
+                    let owner = self
+                        .unsharing
+                        .as_ref()
+                        .map(|u| u.owner.clone())
+                        .unwrap_or_default();
+                    for account in share::others_allowed(&owner, &r.lines) {
+                        self.command(
+                            &format!("server-access -d {}", quote(&account)),
+                            Expect::Quiet,
+                        );
+                    }
+                    self.command("server-access -l", Expect::ShareCheck);
+                } else if let Some(u) = &mut self.unsharing {
+                    u.access = Some(share::Access::Unlisted);
+                    self.unshare_done(out);
+                }
+            }
+            Expect::ShareCheck => {
+                if let Some(u) = &mut self.unsharing {
+                    u.access = Some(if r.ok {
+                        let left = share::others_allowed(&u.owner, &r.lines);
+                        if left.is_empty() {
+                            share::Access::Stopped
+                        } else {
+                            share::Access::Left(left)
+                        }
+                    } else {
+                        share::Access::Unlisted
+                    });
+                }
+                self.unshare_done(out);
+            }
+            Expect::Watchers => {
+                let mut n = 0;
+                if r.ok {
+                    for line in &r.lines {
+                        let line = String::from_utf8_lossy(line);
+                        if let Some(name) = line.trim_end().strip_suffix(" 1") {
+                            self.command(
+                                &format!("detach-client -t {}", quote(name)),
+                                Expect::WatcherOff,
+                            );
+                            n += 1;
+                        }
+                    }
+                }
+                if let Some(u) = &mut self.unsharing {
+                    u.listed = Some(r.ok);
+                    u.detaching = n;
+                }
+                self.unshare_done(out);
+            }
+            Expect::WatcherOff => {
+                if let Some(u) = &mut self.unsharing {
+                    u.detaching = u.detaching.saturating_sub(1);
+                    if r.ok {
+                        u.detached += 1;
+                    } else {
+                        u.missed += 1;
+                    }
+                }
+                self.unshare_done(out);
+            }
             Expect::SessionOption(name) => {
                 let value = r
                     .lines
@@ -1861,6 +2096,144 @@ mod tests {
 
     fn note(s: &str) -> Item {
         Item::Notification(Notification::parse(s.as_bytes()).unwrap())
+    }
+
+    fn failed(lines: &[&str]) -> Item {
+        let mut r = reply(lines);
+        if let Item::Reply(r) = &mut r {
+            r.ok = false;
+        }
+        r
+    }
+
+    /// A controller attached to session `pair` on a server of `version` at
+    /// `socket`, its commands so far taken; the replies left for after the
+    /// server's are answered empty.
+    fn attached_to(version: &str, socket: &str) -> Controller {
+        let mut c = Controller::new(80, 24, 100);
+        c.handle(note("%session-changed $0 pair"));
+        c.take_output();
+        c.handle(reply(&[]));
+        c.handle(reply(&[&format!("{version} {socket}")]));
+        while !c.expect.is_empty() {
+            c.handle(reply(&[]));
+        }
+        c
+    }
+
+    #[test]
+    fn shares_only_when_tmux_keeps_the_promise() {
+        let shared = "/tmp/ferossh-share-alice/default";
+        let bob = vec!["bob".to_owned(), "bad name".to_owned()];
+        // Not the shared server.
+        let mut c = attached_to("3.9", "/tmp/tmux-1000/default");
+        assert_eq!(
+            c.open_share(&bob, true),
+            Err(share::Refused::NotShareServer)
+        );
+        // No access list before 3.3.
+        let mut c = attached_to("3.2a", shared);
+        assert_eq!(
+            c.open_share(&bob, true),
+            Err(share::Refused::NoAccessList("3.2a".into()))
+        );
+        // Read-only needs 3.9, and a release.
+        let mut c = attached_to("3.4", shared);
+        assert_eq!(
+            c.open_share(&bob, false),
+            Err(share::Refused::NotReadOnly("3.4".into()))
+        );
+        let mut c = attached_to("next-3.9", shared);
+        assert!(matches!(
+            c.open_share(&bob, false),
+            Err(share::Refused::NotReadOnly(_))
+        ));
+        assert!(c.take_output().is_empty());
+        let mut c = attached_to("3.9", shared);
+        assert_eq!(c.open_share(&bob, false).as_deref(), Ok(shared));
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "server-access -r 'bob'\nrun-shell 'chmod 666 /tmp/ferossh-share-alice/default'\n"
+        );
+        assert_eq!(
+            c.handle(failed(&["no such user"])),
+            vec![Event::ShareRefused {
+                account: "bob".into(),
+                message: "no such user".into()
+            }]
+        );
+        // Let them type: 3.3 is enough.
+        let mut c = attached_to("3.4", shared);
+        assert!(c.open_share(&bob, true).is_ok());
+        assert!(
+            String::from_utf8(c.take_output())
+                .unwrap()
+                .starts_with("server-access -w 'bob'\n")
+        );
+        assert_eq!(c.open_share(&[], true), Err(share::Refused::NoAccounts));
+    }
+
+    #[test]
+    fn stop_sharing_takes_everyone_off_and_says_so() {
+        let mut c = attached_to("3.4", "/tmp/ferossh-share-alice/default");
+        assert!(c.stop_sharing());
+        assert!(!c.stop_sharing(), "one at a time");
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        let lines: Vec<&str> = cmds.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "run-shell 'chmod 600 /tmp/ferossh-share-alice/default'",
+                "server-access -l",
+                "list-clients -t '=pair' -F '#{client_name} #{client_readonly}'",
+            ]
+        );
+        assert!(c.handle(reply(&[])).is_empty());
+        assert!(
+            c.handle(reply(&["alice (W)", "bob (R)", "root (W)", "carol x (W)"]))
+                .is_empty()
+        );
+        // Two watchers, one of them read-only (this client is not).
+        assert!(c.handle(reply(&["/dev/pts/3 0", "client-77 1"])).is_empty());
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        assert_eq!(
+            cmds,
+            "server-access -d 'bob'\nserver-access -d 'carol x'\nserver-access -l\n\
+             detach-client -t 'client-77'\n"
+        );
+        assert!(c.handle(reply(&[])).is_empty());
+        assert!(c.handle(reply(&[])).is_empty());
+        assert!(c.handle(reply(&["alice (W)", "carol x (W)"])).is_empty());
+        let ev = c.handle(reply(&[]));
+        assert_eq!(
+            ev,
+            vec![Event::Unshared(share::Unshared {
+                access: share::Access::Left(vec!["carol x".into()]),
+                listed: true,
+                detached: 1,
+                missed: 0,
+            })]
+        );
+        // Done: another one may start.
+        assert!(c.stop_sharing());
+    }
+
+    #[test]
+    fn stop_sharing_on_the_private_server() {
+        let mut c = attached_to("3.4", "/tmp/tmux-1000/default");
+        assert!(c.stop_sharing());
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        assert!(cmds.starts_with("list-clients"), "{cmds}");
+        let ev = c.handle(failed(&["no clients"]));
+        assert_eq!(
+            ev,
+            vec![Event::Unshared(share::Unshared {
+                access: share::Access::Private,
+                listed: false,
+                detached: 0,
+                missed: 0,
+            })]
+        );
     }
 
     #[test]

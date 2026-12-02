@@ -809,6 +809,9 @@ enum Expect {
     Clients(String),
     /// `new-window -d -P -F '#{window_id}'` for [`Controller::new_window_for`].
     NewWindow(u64),
+    /// `display -p '#{pane_current_path}'` for
+    /// [`Controller::new_window_beside`]: then the window.
+    PaneCwd(u64, Option<String>),
     /// `show-options -v -q` of this session option.
     SessionOption(String),
     /// Nothing to do with the reply, not even an error (for commands
@@ -980,6 +983,16 @@ impl Controller {
             line.push_str(&format!(" -c {}", quote(d)));
         }
         self.command(&line, Expect::NewWindow(token));
+    }
+
+    /// [`Controller::new_window_for`] in the folder `pane`'s shell is in,
+    /// as tmux knows it (`#{pane_current_path}`); `fallback` if tmux does
+    /// not know it.
+    pub fn new_window_beside(&mut self, token: u64, pane: PaneId, fallback: Option<&str>) {
+        self.command(
+            &format!("display -p -t {pane} '#{{pane_current_path}}'"),
+            Expect::PaneCwd(token, fallback.map(str::to_owned)),
+        );
     }
 
     /// Give `window` its own size, in this client, apart from the client
@@ -1407,6 +1420,15 @@ impl Controller {
                     self.command(&line, Expect::Clients(own));
                 }
             }
+            Expect::PaneCwd(token, fallback) => {
+                let path = r
+                    .lines
+                    .first()
+                    .filter(|_| r.ok)
+                    .map(|l| text(l))
+                    .filter(|p| p.starts_with('/'));
+                self.new_window_for(token, path.as_deref().or(fallback.as_deref()));
+            }
             Expect::NewWindow(token) => {
                 let id = r
                     .lines
@@ -1542,6 +1564,36 @@ mod tests {
         );
         c.swap_windows(WindowId(1), WindowId(2));
         assert_eq!(c.take_output(), b"swap-window -d -s @1 -t @2\n");
+    }
+
+    #[test]
+    fn a_window_beside_a_pane_starts_in_its_folder() {
+        let mut c = Controller::new(80, 24, 0);
+        c.new_window_beside(4, PaneId(3), Some("~"));
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "display -p -t %3 '#{pane_current_path}'\n"
+        );
+        assert!(c.handle(reply(&["/srv/my app"])).is_empty());
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id}' -c '/srv/my app'\n"
+        );
+        assert_eq!(
+            c.handle(reply(&["@7"])),
+            vec![Event::WindowCreated {
+                token: 4,
+                window: WindowId(7)
+            }]
+        );
+        // tmux does not know: the fallback.
+        c.new_window_beside(5, PaneId(3), Some("~"));
+        c.take_output();
+        assert!(c.handle(reply(&[""])).is_empty());
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id}' -c '~'\n"
+        );
     }
     use super::*;
 

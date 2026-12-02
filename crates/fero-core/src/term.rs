@@ -153,6 +153,7 @@ pub struct Terminal {
     parser: Processor,
     pending: Arc<Mutex<Pending>>,
     mouse_off: MouseOff,
+    alt_switch: AltSwitch,
     /// Long lines wrap onto the next row (the default). Off, the main
     /// screen's grid is [`NO_WRAP_COLS`] wide (the server is still told
     /// the view's width) and auto-wrap is held off there, so a long line
@@ -218,6 +219,48 @@ impl MouseOff {
     }
 }
 
+/// Finds the sequences that switch to or from the alternate screen
+/// (`CSI ? 1049 h` and kin), so the grid can take the screen's width
+/// before the text after them is written. Tracked across reads.
+#[derive(Debug, Default)]
+struct AltSwitch {
+    state: u8,
+    param: u32,
+    hit: bool,
+}
+
+impl AltSwitch {
+    /// Feed one byte; `true` right after a sequence that switches screens.
+    fn feed(&mut self, b: u8) -> bool {
+        let alt = |p: u32| matches!(p, 47 | 1047 | 1049);
+        match (self.state, b) {
+            (_, 0x1b) => self.state = 1,
+            (1, b'[') => self.state = 2,
+            (2, b'?') => {
+                self.state = 3;
+                self.param = 0;
+                self.hit = false;
+            }
+            (3, b'0'..=b'9') => {
+                self.param = self
+                    .param
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(b - b'0'));
+            }
+            (3, b';') => {
+                self.hit |= alt(self.param);
+                self.param = 0;
+            }
+            (3, b'h' | b'l') => {
+                self.state = 0;
+                return self.hit || alt(self.param);
+            }
+            _ => self.state = 0,
+        }
+        false
+    }
+}
+
 /// All the mouse tracking modes off.
 const ALL_MOUSE_OFF: &[u8] = b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
 
@@ -255,6 +298,7 @@ impl Terminal {
             parser: Processor::new(),
             pending,
             mouse_off: MouseOff::default(),
+            alt_switch: AltSwitch::default(),
             wrap: true,
             wrap_held: false,
             view_cols: size.cols,
@@ -402,14 +446,24 @@ impl Terminal {
     pub fn advance(&mut self, bytes: &[u8]) {
         let mut from = 0;
         for (i, b) in bytes.iter().enumerate() {
-            if self.mouse_off.feed(*b) {
+            let mouse_off = self.mouse_off.feed(*b);
+            let switched = self.alt_switch.feed(*b) && !self.wrap;
+            if mouse_off || switched {
                 self.parser.advance(&mut self.term, &bytes[from..=i]);
-                self.parser.advance(&mut self.term, ALL_MOUSE_OFF);
                 from = i + 1;
+            }
+            if mouse_off {
+                self.parser.advance(&mut self.term, ALL_MOUSE_OFF);
+            }
+            if switched {
+                // Word wrap off: the alternate screen gets the view's width
+                // (and auto-wrap) before what is written on it, the main
+                // screen its wide grid back.
+                self.fit_grid();
             }
         }
         self.parser.advance(&mut self.term, &bytes[from..]);
-        // The alternate screen came or went: its grid is the view's width.
+        // Anything else that changed screens (a reset): fit again.
         if !self.wrap {
             self.fit_grid();
         }
@@ -657,10 +711,13 @@ mod tests {
         let mut t = term(20, 5);
         t.set_wrap(false);
         assert!(!t.term().mode().contains(TermMode::LINE_WRAP));
-        t.advance(b"\x1b[?1049h");
+        // The text in the same read as the switch wraps at the view's width.
+        let mut bytes = b"\x1b[?1049h".to_vec();
+        bytes.extend([b'z'; 25]);
+        t.advance(&bytes);
         assert_eq!(t.grid_columns(), 20);
         assert!(t.term().mode().contains(TermMode::LINE_WRAP));
-        t.advance(&[b'z'; 25]);
+        assert_eq!(t.screen_lines()[0].len(), 20);
         assert_eq!(t.screen_lines()[1], "zzzzz");
         t.advance(b"\x1b[?1049l");
         assert_eq!(t.grid_columns(), NO_WRAP_COLS);

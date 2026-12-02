@@ -795,11 +795,15 @@ enum Expect {
     Server,
     /// `display -t @w` with [`WINDOW_FORMAT`], for a window added later.
     Window,
-    /// Snapshot part 1: the current screen with history.
+    /// Snapshot part 1: the history, wrapped lines joined.
+    CaptureHistory(PaneId),
+    /// Snapshot part 2: the screen, wrapped lines joined.
+    CaptureJoined(PaneId),
+    /// Snapshot part 3: the screen as tmux shows it, row by row.
     Capture(PaneId),
-    /// Snapshot part 2: the saved normal screen (alternate screen active).
+    /// Snapshot part 4: the saved normal screen (alternate screen active).
     CaptureSaved(PaneId),
-    /// Snapshot part 3: cursor and modes ([`PANE_FORMAT`]).
+    /// Snapshot part 5: cursor and modes ([`PANE_FORMAT`]).
     PaneState(PaneId),
     /// `list-sessions -F '#{session_name}'`.
     Sessions,
@@ -836,10 +840,18 @@ const WINDOW_FORMAT: &str =
 const PANE_FORMAT: &str = "#{cursor_x} #{cursor_y} #{alternate_on} #{cursor_flag} \
      #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{mouse_standard_flag} \
      #{mouse_button_flag} #{mouse_any_flag} #{mouse_sgr_flag} #{wrap_flag} \
-     #{scroll_region_upper} #{scroll_region_lower} #{pane_height}";
+     #{scroll_region_upper} #{scroll_region_lower} #{pane_height} #{history_size}";
 
 #[derive(Default)]
 struct Snapshot {
+    /// The history, lines that only wrapped joined (`-J`).
+    history: Vec<Vec<u8>>,
+    /// The screen, joined the same way: written into a terminal as wide
+    /// as the pane, they wrap again into tmux's rows, now marked as
+    /// wrapped (so they copy as one line and can be unwrapped).
+    joined: Vec<Vec<u8>>,
+    /// The screen row by row (the alternate screen's, while it is on:
+    /// joining could miscount its rows).
     screen: Vec<Vec<u8>>,
     saved: Vec<Vec<u8>>,
 }
@@ -1294,12 +1306,16 @@ impl Controller {
         // One line: tmux runs the three commands without reading pane
         // output in between, so they describe the same moment.
         let line = format!(
-            "capture-pane -p -e -t {pane} -S -{} ; capture-pane -a -q -p -e -t {pane} ; display -p -t {pane} {}",
-            self.history,
+            "capture-pane -p -e -J -t {pane} -S -{} -E -1 ; capture-pane -p -e -J -t {pane} -S 0 ; \
+             capture-pane -p -e -t {pane} -S 0 ; capture-pane -a -q -p -e -t {pane} ; \
+             display -p -t {pane} {}",
+            self.history.max(1),
             quote(PANE_FORMAT)
         );
         self.outbox.extend_from_slice(line.as_bytes());
         self.outbox.push(b'\n');
+        self.expect.push_back(Expect::CaptureHistory(pane));
+        self.expect.push_back(Expect::CaptureJoined(pane));
         self.expect.push_back(Expect::Capture(pane));
         self.expect.push_back(Expect::CaptureSaved(pane));
         self.expect.push_back(Expect::PaneState(pane));
@@ -1386,6 +1402,16 @@ impl Controller {
             Expect::Window => {
                 if let Some(line) = r.lines.first() {
                     self.add_window(line, false, out);
+                }
+            }
+            Expect::CaptureHistory(p) => {
+                if let Some(s) = self.snapshots.get_mut(&p) {
+                    s.history = if r.ok { r.lines } else { Vec::new() };
+                }
+            }
+            Expect::CaptureJoined(p) => {
+                if let Some(s) = self.snapshots.get_mut(&p) {
+                    s.joined = if r.ok { r.lines } else { Vec::new() };
                 }
             }
             Expect::Capture(p) => {
@@ -1505,6 +1531,8 @@ fn build_snapshot(snap: &Snapshot, state: &str) -> Vec<u8> {
     let get = |i: usize| f.get(i).copied().unwrap_or(0);
     let (cx, cy, alternate) = (get(0), get(1), get(2) == 1);
     let height = get(14);
+    // With no history, `-E -1` gives the screen's first line: not history.
+    let history: &[Vec<u8>] = if get(15) > 0 { &snap.history } else { &[] };
     let mut out = Vec::new();
     let lines = |out: &mut Vec<u8>, lines: &[Vec<u8>]| {
         for (i, l) in lines.iter().enumerate() {
@@ -1515,11 +1543,22 @@ fn build_snapshot(snap: &Snapshot, state: &str) -> Vec<u8> {
         }
         out.extend_from_slice(b"\x1b[0m");
     };
+    let mut normal: Vec<Vec<u8>> = history.to_vec();
     if alternate {
-        lines(&mut out, &snap.saved);
+        normal.extend(snap.saved.iter().cloned());
+        lines(&mut out, &normal);
         out.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+        lines(&mut out, &snap.screen);
+    } else {
+        // Joined lines, unless that capture failed.
+        let screen = if snap.joined.is_empty() {
+            &snap.screen
+        } else {
+            &snap.joined
+        };
+        normal.extend(screen.iter().cloned());
+        lines(&mut out, &normal);
     }
-    lines(&mut out, &snap.screen);
     let (upper, lower) = (get(12), get(13));
     if height > 0 && (upper > 0 || lower + 1 < height) && upper < lower {
         out.extend_from_slice(format!("\x1b[{};{}r", upper + 1, lower + 1).as_bytes());
@@ -1890,15 +1929,20 @@ mod tests {
         assert_eq!(ev[2], Event::ActiveWindow(WindowId(0)));
         let cmd = String::from_utf8(c.take_output()).unwrap();
         assert!(
-            cmd.starts_with("capture-pane -p -e -t %0 -S -100 ; capture-pane -a -q"),
+            cmd.starts_with(
+                "capture-pane -p -e -J -t %0 -S -100 -E -1 ; capture-pane -p -e -J -t %0 -S 0 ; \
+                 capture-pane -p -e -t %0 -S 0 ; capture-pane -a -q"
+            ),
             "{cmd}"
         );
         // The capture already contains "early"; later output follows the
-        // snapshot.
+        // snapshot. No history: what `-E -1` gives is left out.
+        assert!(c.handle(reply(&["not history"])).is_empty());
         assert!(c.handle(reply(&["$ early", ""])).is_empty());
+        assert!(c.handle(reply(&["$ ea", "rly", ""])).is_empty());
         assert!(c.handle(note(r"%output %0 late")).is_empty());
         assert!(c.handle(reply(&[])).is_empty());
-        let ev = c.handle(reply(&["7 0 0 1 0 0 0 0 0 0 0 1 0 23 24"]));
+        let ev = c.handle(reply(&["7 0 0 1 0 0 0 0 0 0 0 1 0 23 24 0"]));
         let Event::PaneSnapshot { pane, data } = &ev[0] else {
             panic!("{ev:?}")
         };
@@ -1921,16 +1965,22 @@ mod tests {
         // Pane 0 got narrower: captured again. Output from before the
         // capture is part of it; output after it follows the snapshot.
         let cmd = String::from_utf8(c.take_output()).unwrap();
-        assert!(cmd.starts_with("capture-pane -p -e -t %0 "), "{cmd}");
+        assert!(cmd.starts_with("capture-pane -p -e -J -t %0 "), "{cmd}");
         assert!(c.handle(note(r"%output %0 during")).is_empty());
+        assert!(c.handle(reply(&["older"])).is_empty());
+        assert!(c.handle(reply(&["$ early"])).is_empty());
         assert!(c.handle(reply(&["$ early"])).is_empty());
         assert!(c.handle(note(r"%output %0 after")).is_empty());
         assert!(c.handle(reply(&[])).is_empty());
-        let ev = c.handle(reply(&["0 1 0 1 0 0 0 0 0 0 0 1 0 23 24"]));
+        let ev = c.handle(reply(&["0 1 0 1 0 0 0 0 0 0 0 1 0 23 24 5"]));
         let Event::PaneSnapshot { data, .. } = &ev[0] else {
             panic!("{ev:?}")
         };
         assert!(data.ends_with(b"after"));
+        assert!(
+            data.starts_with(b"older\x1b[0m\r\n$ early"),
+            "history first"
+        );
         assert!(!data.windows(6).any(|w| w == b"during"));
         // A new window: described by a query; its early output is kept.
         assert!(c.handle(note("%window-add @1")).is_empty());
@@ -2035,13 +2085,16 @@ mod tests {
     #[test]
     fn snapshot_of_alternate_screen_and_modes() {
         let snap = Snapshot {
+            history: vec![b"old".to_vec()],
+            // Joined lines are not used for the alternate screen.
+            joined: vec![b"v".to_vec()],
             screen: vec![b"vim".to_vec()],
             saved: vec![b"$ vim".to_vec()],
         };
-        let d = build_snapshot(&snap, "2 0 1 0 0 1 1 0 1 0 1 1 0 9 24");
+        let d = build_snapshot(&snap, "2 0 1 0 0 1 1 0 1 0 1 1 0 9 24 1");
         assert_eq!(
             d.as_slice(),
-            &b"$ vim\x1b[0m\x1b[?1049h\x1b[H\x1b[2Jvim\x1b[0m\x1b[1;10r\x1b[1;3H\x1b[?25l\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h"[..]
+            &b"old\x1b[0m\r\n$ vim\x1b[0m\x1b[?1049h\x1b[H\x1b[2Jvim\x1b[0m\x1b[1;10r\x1b[1;3H\x1b[?25l\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h"[..]
         );
     }
 

@@ -1275,6 +1275,12 @@ impl Controller {
         }
     }
 
+    /// Forget `pane`'s scrollback in tmux too (else a new capture, after
+    /// a resize or attaching again, brings it back).
+    pub fn clear_history(&mut self, pane: PaneId) {
+        self.plain(format!("clear-history -t {pane}"));
+    }
+
     /// Detach: tmux keeps the session running and ends control mode.
     pub fn detach(&mut self) {
         self.plain("detach-client".into());

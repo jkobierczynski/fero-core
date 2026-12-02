@@ -522,6 +522,11 @@ impl Terminal {
         self.term.scroll_display(Scroll::Delta(lines));
     }
 
+    /// Forget the scrollback (the screen stays), as `CSI 3 J` does.
+    pub fn clear_scrollback(&mut self) {
+        self.term.grid_mut().clear_history();
+    }
+
     /// Scroll the view back to the live screen.
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_display(Scroll::Bottom);
@@ -653,6 +658,18 @@ mod tests {
 
     fn term(cols: u16, rows: u16) -> Terminal {
         Terminal::new(cols, rows, TerminalSettings::default())
+    }
+
+    #[test]
+    fn clears_the_scrollback_but_not_the_screen() {
+        let mut t = Terminal::new(10, 3, TerminalSettings::default());
+        for i in 0..10 {
+            t.advance(format!("line{i}\r\n").as_bytes());
+        }
+        assert!(t.history_size() > 0);
+        t.clear_scrollback();
+        assert_eq!(t.history_size(), 0);
+        assert_eq!(t.screen_lines()[0], "line8");
     }
 
     #[test]

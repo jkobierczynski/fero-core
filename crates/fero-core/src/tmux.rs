@@ -403,7 +403,13 @@ impl Notification {
                 }
             }
             "%window-add" => Notification::WindowAdd(WindowId::parse(&first)?),
-            "%window-close" => Notification::WindowClose(WindowId::parse(&first)?),
+            // tmux (3.4 at least) reports a window of the attached session
+            // that closed because its last pane exited as unlinked: it is
+            // taken out of the session before the notice goes out. A window
+            // the controller does not know is ignored, so both are a close.
+            "%window-close" | "%unlinked-window-close" => {
+                Notification::WindowClose(WindowId::parse(&first)?)
+            }
             "%window-renamed" => Notification::WindowRenamed {
                 window: WindowId::parse(&first)?,
                 name: text(&after),
@@ -1769,6 +1775,14 @@ mod tests {
             vec![Event::WindowClosed(WindowId(1))]
         );
         assert_eq!(c.windows().len(), 1);
+        // A window whose last pane exited comes as unlinked (tmux 3.4); one
+        // of another session is not known here and changes nothing.
+        assert_eq!(
+            c.handle(note("%unlinked-window-close @0")),
+            vec![Event::WindowClosed(WindowId(0))]
+        );
+        assert!(c.windows().is_empty());
+        assert!(c.handle(note("%unlinked-window-close @9")).is_empty());
     }
 
     #[test]

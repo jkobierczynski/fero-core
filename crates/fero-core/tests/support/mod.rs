@@ -112,6 +112,27 @@ impl Drop for TempDir {
     }
 }
 
+/// A free port no other sshd in this test process was given. The OS can
+/// hand out a port again once the probe listener is closed, and on Windows
+/// sshd binds with `SO_REUSEADDR`, which there lets a second sshd listen on
+/// the same port beside the first: both come up, and a client reaches
+/// whichever, with the wrong host key. So ports are never given twice.
+fn fresh_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    // Probes held open together get different ports.
+    let mut probes = Vec::new();
+    loop {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        probes.push(l);
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
+}
+
 /// Generate a key pair with `ssh-keygen`; returns the private key path.
 pub fn keygen(sshd: &Path, dir: &Path, name: &str, kind: &str) -> PathBuf {
     let path = dir.join(name);
@@ -258,10 +279,7 @@ impl Sshd {
         // Picking a free port and binding it in sshd is racy when tests run
         // in parallel, so retry with a new port if this sshd does not come up.
         for _attempt in 0..5 {
-            let port = {
-                let l = TcpListener::bind("127.0.0.1:0").unwrap();
-                l.local_addr().unwrap().port()
-            };
+            let port = fresh_port();
             let config = d.join("sshd_config");
             std::fs::write(
                 &config,

@@ -758,9 +758,14 @@ fn x11_channels_reach_the_application_only_when_accepted() {
             return;
         }
         assert!(out.contains("DISPLAY=localhost:6"), "{out}");
-        // At a line's start: a traceback quotes the program's source,
-        // which holds the text too.
-        assert!(!out.lines().any(|l| l.starts_with("GOT=")), "{out}");
+        // Nothing came back. sshd closes the program's connection when the
+        // channel is refused: depending on timing that is a reset (a
+        // traceback, which quotes the source: hence at a line's start) or
+        // an orderly close (an empty `GOT=`).
+        assert!(
+            !out.lines().any(|l| l.starts_with("GOT=") && l != "GOT="),
+            "{out}"
+        );
 
         // Accepted: the setup arrives as sent, with the cookie.
         let s = sshd.connect_authenticated().await;

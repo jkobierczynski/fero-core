@@ -152,7 +152,55 @@ pub struct Terminal {
     term: Term<Listener>,
     parser: Processor,
     pending: Arc<Mutex<Pending>>,
+    mouse_off: MouseOff,
 }
+
+/// Finds the sequences that turn a mouse mode off (`CSI ? 1000 l` and
+/// kin). In xterm and tmux turning off any one of them stops mouse
+/// reporting; the parser only drops the one named, so a program that
+/// turned on two (htop: clicks and motion) and off one leaves the shell
+/// getting mouse reports as text. Tracked across reads.
+#[derive(Debug, Default)]
+struct MouseOff {
+    state: u8,
+    param: u32,
+    hit: bool,
+}
+
+impl MouseOff {
+    /// Feed one byte; `true` right after a sequence that turns mouse
+    /// reporting off.
+    fn feed(&mut self, b: u8) -> bool {
+        match (self.state, b) {
+            (_, 0x1b) => self.state = 1,
+            (1, b'[') => self.state = 2,
+            (2, b'?') => {
+                self.state = 3;
+                self.param = 0;
+                self.hit = false;
+            }
+            (3, b'0'..=b'9') => {
+                self.param = self
+                    .param
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(b - b'0'));
+            }
+            (3, b';') => {
+                self.hit |= matches!(self.param, 9 | 1000..=1003);
+                self.param = 0;
+            }
+            (3, b'l') => {
+                self.state = 0;
+                return self.hit || matches!(self.param, 9 | 1000..=1003);
+            }
+            _ => self.state = 0,
+        }
+        false
+    }
+}
+
+/// All the mouse tracking modes off.
+const ALL_MOUSE_OFF: &[u8] = b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
 
 impl std::fmt::Debug for Terminal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -186,12 +234,21 @@ impl Terminal {
             term,
             parser: Processor::new(),
             pending,
+            mouse_off: MouseOff::default(),
         }
     }
 
     /// Process output from the server.
     pub fn advance(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.term, bytes);
+        let mut from = 0;
+        for (i, b) in bytes.iter().enumerate() {
+            if self.mouse_off.feed(*b) {
+                self.parser.advance(&mut self.term, &bytes[from..=i]);
+                self.parser.advance(&mut self.term, ALL_MOUSE_OFF);
+                from = i + 1;
+            }
+        }
+        self.parser.advance(&mut self.term, &bytes[from..]);
     }
 
     /// Resize the screen. Send the new size to the server too
@@ -356,10 +413,30 @@ fn size(cols: u16, rows: u16) -> Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::term::TermMode;
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
     fn term(cols: u16, rows: u16) -> Terminal {
         Terminal::new(cols, rows, TerminalSettings::default())
+    }
+
+    #[test]
+    fn turning_one_mouse_mode_off_turns_them_all_off() {
+        let mut t = term(10, 3);
+        // As htop: clicks and motion, SGR; then off by clicks only, split
+        // over two reads.
+        t.advance(b"\x1b[?1000h\x1b[?1003h\x1b[?1006h");
+        assert!(t.term().mode().intersects(TermMode::MOUSE_MODE));
+        t.advance(b"\x1b[?1006;10");
+        t.advance(b"00l");
+        assert!(!t.term().mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!t.term().mode().contains(TermMode::SGR_MOUSE));
+        // Turned on again after, in the same read: on.
+        t.advance(b"\x1b[?1000lx\x1b[?1002h");
+        assert!(t.term().mode().contains(TermMode::MOUSE_DRAG));
+        // Other modes off leave the mouse alone.
+        t.advance(b"\x1b[?1049l\x1b[?25l");
+        assert!(t.term().mode().contains(TermMode::MOUSE_DRAG));
     }
 
     #[test]

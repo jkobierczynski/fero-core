@@ -259,6 +259,60 @@ fn control_mode_attach_type_split_detach_reattach() {
             .await;
         assert_eq!(c.ctrl.windows().len(), 2);
 
+        // A second client on the session; Detach other clients sends it
+        // away and keeps this one.
+        let mut other = Client::open(
+            &session,
+            &format!("{tmux} -S {socket_path} -CC attach -t fero"),
+        )
+        .await;
+        other
+            .until("the other client", |e| matches!(e, Event::Attached { .. }))
+            .await;
+        c.ctrl.detach_others();
+        c.flush().await;
+        let ev = c
+            .until("the others detached", |e| {
+                matches!(e, Event::DetachedOthers(_))
+            })
+            .await;
+        assert!(ev.contains(&Event::DetachedOthers(1)), "{ev:?}");
+        other
+            .until("the other's exit", |e| matches!(e, Event::Exit { .. }))
+            .await;
+
+        // The sessions, a new one, and back.
+        c.ctrl.list_sessions();
+        c.flush().await;
+        let ev = c
+            .until("the sessions", |e| matches!(e, Event::Sessions(_)))
+            .await;
+        assert!(ev.contains(&Event::Sessions(vec!["fero".into()])), "{ev:?}");
+        c.ctrl.new_session();
+        c.flush().await;
+        let ev = c
+            .until(
+                "the new session",
+                |e| matches!(e, Event::Attached { session } if session != "fero"),
+            )
+            .await;
+        assert!(
+            c.ctrl.windows().is_empty() || ev.iter().any(|e| matches!(e, Event::WindowAdded(_)))
+        );
+        c.ctrl.switch_session("fero");
+        c.flush().await;
+        c.until(
+            "back on fero",
+            |e| matches!(e, Event::Attached { session } if session == "fero"),
+        )
+        .await;
+        let mut added = 0;
+        c.until("fero's windows", |e| {
+            added += usize::from(matches!(e, Event::WindowAdded(_)));
+            added == 2
+        })
+        .await;
+
         // Detach: tmux leaves control mode, the session keeps running.
         c.ctrl.detach();
         c.flush().await;
@@ -293,5 +347,119 @@ fn control_mode_attach_type_split_detach_reattach() {
                 matches!(e, Event::Exit { .. })
             })
             .await;
+    });
+}
+
+/// Each window sized on its own (FeroShell layout): a window opened for a
+/// token reports which it is, and two windows keep different sizes.
+#[test]
+fn windows_get_their_own_sizes() {
+    let Some(tmux) = tmux_path() else {
+        assert!(
+            std::env::var("FERO_REQUIRE_TMUX").is_err(),
+            "FERO_REQUIRE_TMUX is set but tmux is not installed"
+        );
+        eprintln!("tmux not installed; skipping");
+        return;
+    };
+    let Some(sshd) = Sshd::start(SshdOptions::default()) else {
+        return;
+    };
+    let socket_path = format!("{}/tmux.sock", support::cfg_path(&sshd.dir.0));
+    let _guard = KillServer {
+        tmux: tmux.clone(),
+        socket: socket_path.clone(),
+    };
+    let new = format!(
+        "{tmux} -S {socket_path} -f /dev/null -CC new-session -s sizes -x 80 -y 24 'env PS1=\"$ \" sh'"
+    );
+    block_on(async {
+        let session = sshd.connect_authenticated().await;
+        let mut c = Client::open(&session, &new).await;
+        let ev = c
+            .until("the first window", |e| {
+                matches!(e, Event::PaneSnapshot { .. })
+            })
+            .await;
+        let Some(Event::WindowAdded(first)) =
+            ev.iter().find(|e| matches!(e, Event::WindowAdded(_)))
+        else {
+            panic!("{ev:?}");
+        };
+        let first = first.id;
+        let version = ev
+            .iter()
+            .find_map(|e| match e {
+                Event::Server { version, .. } => Some(version.clone()),
+                _ => None,
+            })
+            .unwrap();
+        if !fero_core::tmux::at_least(&version, 3, 3) {
+            eprintln!("tmux {version} has no per-window sizes; skipping");
+            return;
+        }
+
+        c.ctrl.new_window_for(7, Some("/tmp"));
+        c.flush().await;
+        let ev = c
+            .until("the window asked for", |e| {
+                matches!(e, Event::WindowCreated { token: 7, .. })
+            })
+            .await;
+        let second = ev
+            .iter()
+            .find_map(|e| match e {
+                Event::WindowCreated { token: 7, window } => Some(*window),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(second, first);
+
+        let size_of = |c: &Client, w| {
+            c.ctrl.windows()[&w]
+                .layout
+                .as_ref()
+                .map(|l| (l.cols, l.rows))
+        };
+        c.ctrl.resize_window(first, 70, 20);
+        c.ctrl.resize_window(second, 50, 12);
+        c.flush().await;
+        let (mut a, mut b) = (false, false);
+        c.until("both sizes", |e| {
+            if let Event::Layout { window, layout } = e {
+                if *window == first {
+                    a = (layout.cols, layout.rows) == (70, 20);
+                }
+                if *window == second {
+                    b = (layout.cols, layout.rows) == (50, 12);
+                }
+            }
+            a && b
+        })
+        .await;
+        assert_eq!(size_of(&c, first), Some((70, 20)), "{}", c.log.join("\n"));
+        assert_eq!(size_of(&c, second), Some((50, 12)), "{}", c.log.join("\n"));
+
+        // Swap their places in the window list.
+        let index = |c: &Client, w| c.ctrl.windows()[&w].index;
+        let (i1, i2) = (index(&c, first), index(&c, second));
+        c.ctrl.swap_windows(first, second);
+        c.ctrl.detach();
+        c.flush().await;
+        c.until("the end", |e| matches!(e, Event::Exit { .. }))
+            .await;
+        let out = std::process::Command::new(&tmux)
+            .args([
+                "-S",
+                &socket_path,
+                "list-windows",
+                "-F",
+                "#{window_id} #{window_index}",
+            ])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(listed.contains(&format!("{first} {i2}")), "{listed}");
+        assert!(listed.contains(&format!("{second} {i1}")), "{listed}");
     });
 }

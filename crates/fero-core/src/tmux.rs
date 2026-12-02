@@ -33,6 +33,12 @@ use std::fmt;
 
 use crate::sanitize;
 
+pub mod saved;
+
+/// The `refresh-client -B` subscription that follows the session's saved
+/// layout (the same name FeroSSH uses).
+const LAYOUT_SUBSCRIPTION: &str = "ferossh-layout";
+
 /// Start of control mode: DCS `ESC P 1000 p`.
 pub const START: &[u8] = b"\x1bP1000p";
 
@@ -41,6 +47,9 @@ pub const DEFAULT_HISTORY: u32 = 2000;
 
 /// Output kept for a pane tmux has not described yet.
 const MAX_BUFFERED: usize = 1 << 20;
+
+/// At most this many sessions are listed.
+const MAX_SESSIONS: usize = 500;
 
 /// Longest control-mode line accepted; longer lines are dropped.
 const MAX_LINE: usize = 16 << 20;
@@ -103,6 +112,27 @@ pub fn decode_output(escaped: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Whether tmux `version` (as `display -p '#{version}'` gives it: `3.4`,
+/// `3.3a`, `next-3.5`, `openbsd-7.4`…) is `major.minor` or later. A
+/// version that cannot be read counts as too old; `master` as new.
+#[must_use]
+pub fn at_least(version: &str, major: u32, minor: u32) -> bool {
+    if version == "master" {
+        return true;
+    }
+    let v = version.rsplit('-').next().unwrap_or(version);
+    let mut parts = v.split('.');
+    let num = |p: Option<&str>| -> Option<u32> {
+        let d: String = p?.chars().take_while(char::is_ascii_digit).collect();
+        d.parse().ok()
+    };
+    match (num(parts.next()), num(parts.next())) {
+        (Some(a), Some(b)) => (a, b) >= (major, minor),
+        (Some(a), None) => a > major,
+        _ => false,
+    }
 }
 
 /// Quote one argument for a tmux command line.
@@ -324,6 +354,13 @@ pub enum Notification {
     ConfigError(String),
     /// tmux is ending control mode.
     Exit(Option<String>),
+    /// A `refresh-client -B` subscription's value changed.
+    SubscriptionChanged {
+        /// The subscription's name.
+        name: String,
+        /// Its new value (sanitised).
+        value: String,
+    },
     /// Any other notification, by name (`%sessions-changed`, …).
     Other(String),
 }
@@ -379,7 +416,13 @@ impl Notification {
                 }
             }
             "%window-add" => Notification::WindowAdd(WindowId::parse(&first)?),
-            "%window-close" => Notification::WindowClose(WindowId::parse(&first)?),
+            // tmux (3.4 at least) reports a window of the attached session
+            // that closed because its last pane exited as unlinked: it is
+            // taken out of the session before the notice goes out. A window
+            // the controller does not know is ignored, so both are a close.
+            "%window-close" | "%unlinked-window-close" => {
+                Notification::WindowClose(WindowId::parse(&first)?)
+            }
             "%window-renamed" => Notification::WindowRenamed {
                 window: WindowId::parse(&first)?,
                 name: text(&after),
@@ -401,6 +444,14 @@ impl Notification {
             "%message" => Notification::Message(text(rest)),
             "%config-error" => Notification::ConfigError(text(rest)),
             "%exit" => Notification::Exit((!rest.is_empty()).then(|| text(rest))),
+            "%subscription-changed" => {
+                // name $session @window index %pane ... : value
+                let colon = after.windows(3).position(|w| w == b" : ")?;
+                Notification::SubscriptionChanged {
+                    name: first,
+                    value: text(&after[colon + 3..]),
+                }
+            }
             other => Notification::Other(text(other.as_bytes())),
         })
     }
@@ -699,6 +750,30 @@ pub enum Event {
     },
     /// A message for the user (`display-message`, config errors).
     Message(String),
+    /// The server's sessions, for picking one ([`Controller::list_sessions`]),
+    /// sanitised, in tmux's order.
+    Sessions(Vec<String>),
+    /// Other clients were detached from the session
+    /// ([`Controller::detach_others`]): how many.
+    DetachedOthers(usize),
+    /// The window [`Controller::new_window_for`] asked for exists; its
+    /// [`Event::WindowAdded`] comes too (before or after).
+    WindowCreated {
+        /// What the caller passed, to know where to put it.
+        token: u64,
+        /// The new window.
+        window: WindowId,
+    },
+    /// A session option FeroShell and FeroSSH keep their layout in
+    /// ([`saved::OPTION`], [`saved::MODE_OPTION`]): read on attaching,
+    /// before the session's windows are listed, and again whenever another
+    /// client writes the layout. `None` when unset.
+    SessionOption {
+        /// The option (`@ferossh-layout`).
+        name: String,
+        /// Its value (sanitised).
+        value: Option<String>,
+    },
     /// Control mode ended (detached, session killed, server exited).
     Exit {
         /// tmux's reason, if it gave one.
@@ -723,6 +798,25 @@ enum Expect {
     CaptureSaved(PaneId),
     /// Snapshot part 3: cursor and modes ([`PANE_FORMAT`]).
     PaneState(PaneId),
+    /// `list-sessions -F '#{session_name}'`.
+    Sessions,
+    /// `new-session -d -P -F '#{session_name}'`: switch to it.
+    NewSession,
+    /// `display -p '#{client_name}'`: this client, then the others of
+    /// the session.
+    OwnClient,
+    /// `list-clients` of the session; this client's name.
+    Clients(String),
+    /// `new-window -d -P -F '#{window_id}'` for [`Controller::new_window_for`].
+    NewWindow(u64),
+    /// `display -p '#{pane_current_path}'` for
+    /// [`Controller::new_window_beside`]: then the window.
+    PaneCwd(u64, Option<String>),
+    /// `show-options -v -q` of this session option.
+    SessionOption(String),
+    /// Nothing to do with the reply, not even an error (for commands
+    /// older tmux may not know).
+    Quiet,
 }
 
 const SERVER_FORMAT: &str = "#{version} #{socket_path}";
@@ -764,6 +858,11 @@ pub struct Controller {
     early: HashMap<PaneId, Vec<u8>>,
     history: u32,
     size: (u16, u16),
+    /// The attached session's name.
+    session: String,
+    /// Sizes given to single windows ([`Controller::resize_window`]),
+    /// sent again on every attach.
+    window_sizes: BTreeMap<WindowId, (u16, u16)>,
 }
 
 impl fmt::Debug for Controller {
@@ -794,6 +893,8 @@ impl Controller {
             early: HashMap::new(),
             history,
             size: (cols.max(2), rows.max(2)),
+            session: String::new(),
+            window_sizes: BTreeMap::new(),
         }
     }
 
@@ -872,6 +973,47 @@ impl Controller {
         self.plain("new-window".into());
     }
 
+    /// Open a new window in the background, starting in `dir` if given;
+    /// [`Event::WindowCreated`] answers with `token` and its id, so the
+    /// caller knows which of the windows that appear is the one it asked
+    /// for (another client may open windows meanwhile).
+    pub fn new_window_for(&mut self, token: u64, dir: Option<&str>) {
+        let mut line = String::from("new-window -d -P -F '#{window_id}'");
+        if let Some(d) = dir.filter(|d| !d.is_empty()) {
+            line.push_str(&format!(" -c {}", quote(d)));
+        }
+        self.command(&line, Expect::NewWindow(token));
+    }
+
+    /// [`Controller::new_window_for`] in the folder `pane`'s shell is in,
+    /// as tmux knows it (`#{pane_current_path}`); `fallback` if tmux does
+    /// not know it.
+    pub fn new_window_beside(&mut self, token: u64, pane: PaneId, fallback: Option<&str>) {
+        self.command(
+            &format!("display -p -t {pane} '#{{pane_current_path}}'"),
+            Expect::PaneCwd(token, fallback.map(str::to_owned)),
+        );
+    }
+
+    /// Give `window` its own size, in this client, apart from the client
+    /// size (`refresh-client -C @w:WxH`, tmux 3.3 and later): each window
+    /// is then one native pane, sized as the UI lays it out. Remembered
+    /// and sent again after attaching to a session.
+    pub fn resize_window(&mut self, window: WindowId, cols: u16, rows: u16) {
+        let size = (cols.max(2), rows.max(2));
+        if self.window_sizes.insert(window, size) == Some(size) {
+            return;
+        }
+        if self.attached {
+            self.plain(format!("refresh-client -C {window}:{}x{}", size.0, size.1));
+        }
+    }
+
+    /// Swap two windows' places in the session's window list.
+    pub fn swap_windows(&mut self, a: WindowId, b: WindowId) {
+        self.plain(format!("swap-window -d -s {a} -t {b}"));
+    }
+
     /// Split `pane`.
     pub fn split(&mut self, pane: PaneId, direction: Split) {
         let flag = match direction {
@@ -896,6 +1038,12 @@ impl Controller {
         self.plain(format!("kill-pane -t {pane}"));
     }
 
+    /// Set a user option (`@name`) of the session, quietly. Used for the
+    /// layout FeroShell and FeroSSH share ([`saved`]).
+    pub fn set_option(&mut self, name: &str, value: &str) {
+        self.plain(format!("set-option -q {name} {}", quote(value)));
+    }
+
     /// Close `window` and all its panes.
     pub fn kill_window(&mut self, window: WindowId) {
         self.plain(format!("kill-window -t {window}"));
@@ -916,6 +1064,31 @@ impl Controller {
             line.push_str(&format!(" -y {r}"));
         }
         self.plain(line);
+    }
+
+    /// Ask for the server's sessions; [`Event::Sessions`] answers.
+    pub fn list_sessions(&mut self) {
+        self.command("list-sessions -F '#{session_name}'", Expect::Sessions);
+    }
+
+    /// Attach this client to session `name` instead (exact name, never a
+    /// prefix match).
+    pub fn switch_session(&mut self, name: &str) {
+        self.plain(format!("switch-client -t {}", quote(&format!("={name}"))));
+    }
+
+    /// Start a new session and switch to it.
+    pub fn new_session(&mut self) {
+        self.command("new-session -d -P -F '#{session_name}'", Expect::NewSession);
+    }
+
+    /// Detach every other client of the attached session (so that tmux
+    /// sizes the windows to this one), not those of other sessions as
+    /// `detach-client -a` would. [`Event::DetachedOthers`] answers.
+    pub fn detach_others(&mut self) {
+        if self.attached {
+            self.command("display -p '#{client_name}'", Expect::OwnClient);
+        }
     }
 
     /// Detach: tmux keeps the session running and ends control mode.
@@ -946,6 +1119,7 @@ impl Controller {
                 }
             }
             Notification::SessionChanged { name, .. } => {
+                self.session.clone_from(&name);
                 for id in std::mem::take(&mut self.windows).into_keys() {
                     out.push(Event::WindowClosed(id));
                 }
@@ -955,12 +1129,31 @@ impl Controller {
                 if !self.attached {
                     self.attached = true;
                     self.plain(format!("refresh-client -C {}x{}", self.size.0, self.size.1));
+                    let sizes: Vec<_> = self.window_sizes.iter().map(|(w, s)| (*w, *s)).collect();
+                    for (w, (c, r)) in sizes {
+                        self.plain(format!("refresh-client -C {w}:{c}x{r}"));
+                    }
                     self.command(
                         &format!("display -p {}", quote(SERVER_FORMAT)),
                         Expect::Server,
                     );
+                    // Follow the layout other clients write (tmux 3.2 and
+                    // later; it follows a session switch by itself).
+                    let follow = format!("{LAYOUT_SUBSCRIPTION}::#{{{}}}", saved::OPTION);
+                    self.command(
+                        &format!("refresh-client -B {}", quote(&follow)),
+                        Expect::Quiet,
+                    );
                 }
                 out.push(Event::Attached { session: name });
+                // Before the windows, so the saved layout is known when
+                // they come.
+                for option in [saved::MODE_OPTION, saved::OPTION] {
+                    self.command(
+                        &format!("show-options -v -q {option}"),
+                        Expect::SessionOption(option.to_owned()),
+                    );
+                }
                 self.command(
                     &format!("list-windows -F {}", quote(WINDOW_FORMAT)),
                     Expect::Windows,
@@ -976,6 +1169,7 @@ impl Controller {
                 }
             }
             Notification::WindowClose(id) => {
+                self.window_sizes.remove(&id);
                 if let Some(w) = self.windows.remove(&id) {
                     for p in w.layout.map(|l| l.panes()).unwrap_or_default() {
                         self.live.remove(&p);
@@ -1008,6 +1202,12 @@ impl Controller {
                 out.push(Event::Message(m));
             }
             Notification::Exit(reason) => out.push(Event::Exit { reason }),
+            Notification::SubscriptionChanged { name, value } if name == LAYOUT_SUBSCRIPTION => {
+                out.push(Event::SessionOption {
+                    name: saved::OPTION.to_owned(),
+                    value: (!value.is_empty()).then_some(value),
+                });
+            }
             _ => {}
         }
     }
@@ -1152,6 +1352,16 @@ impl Controller {
                     });
                 }
             }
+            Expect::Quiet => {}
+            Expect::SessionOption(name) => {
+                let value = r
+                    .lines
+                    .first()
+                    .filter(|_| r.ok)
+                    .map(|l| text(l))
+                    .filter(|v| !v.is_empty());
+                out.push(Event::SessionOption { name, value });
+            }
             Expect::Windows => {
                 for line in &r.lines {
                     self.add_window(line, true, out);
@@ -1173,6 +1383,75 @@ impl Controller {
                 if let Some(s) = self.snapshots.get_mut(&p) {
                     s.saved = if r.ok { r.lines } else { Vec::new() };
                 }
+            }
+            Expect::Sessions => {
+                let names = r
+                    .lines
+                    .iter()
+                    .map(|l| sanitize::single_line(&String::from_utf8_lossy(l)))
+                    .filter(|n| !n.is_empty())
+                    .take(MAX_SESSIONS)
+                    .collect();
+                out.push(Event::Sessions(names));
+            }
+            Expect::NewSession => {
+                let name = r
+                    .lines
+                    .first()
+                    .map(|l| String::from_utf8_lossy(l).into_owned());
+                match name.filter(|n| r.ok && !n.is_empty() && !n.contains(['\n', '\r'])) {
+                    Some(n) => self.switch_session(&n),
+                    None => out.push(Event::CommandFailed {
+                        command: "new-session".into(),
+                        message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    }),
+                }
+            }
+            Expect::OwnClient => {
+                let own = r
+                    .lines
+                    .first()
+                    .map(|l| String::from_utf8_lossy(l).into_owned());
+                if let Some(own) = own.filter(|o| r.ok && !o.is_empty()) {
+                    let line = format!(
+                        "list-clients -t {} -F '#{{client_name}}'",
+                        quote(&format!("={}", self.session))
+                    );
+                    self.command(&line, Expect::Clients(own));
+                }
+            }
+            Expect::PaneCwd(token, fallback) => {
+                let path = r
+                    .lines
+                    .first()
+                    .filter(|_| r.ok)
+                    .map(|l| text(l))
+                    .filter(|p| p.starts_with('/'));
+                self.new_window_for(token, path.as_deref().or(fallback.as_deref()));
+            }
+            Expect::NewWindow(token) => {
+                let id = r
+                    .lines
+                    .first()
+                    .and_then(|l| WindowId::parse(String::from_utf8_lossy(l).trim()));
+                match id.filter(|_| r.ok) {
+                    Some(window) => out.push(Event::WindowCreated { token, window }),
+                    None => out.push(Event::CommandFailed {
+                        command: "new-window".into(),
+                        message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    }),
+                }
+            }
+            Expect::Clients(own) => {
+                let mut n = 0;
+                for l in &r.lines {
+                    let c = String::from_utf8_lossy(l).into_owned();
+                    if !c.is_empty() && c != own {
+                        self.plain(format!("detach-client -t {}", quote(&c)));
+                        n += 1;
+                    }
+                }
+                out.push(Event::DetachedOthers(n));
             }
             Expect::PaneState(p) => {
                 let Some(snap) = self.snapshots.remove(&p) else {
@@ -1242,6 +1521,80 @@ fn build_snapshot(snap: &Snapshot, state: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reads_versions() {
+        for (v, ok) in [
+            ("3.4", true),
+            ("3.3", true),
+            ("3.3a", true),
+            ("next-3.5", true),
+            ("3.2a", false),
+            ("2.9", false),
+            ("4", true),
+            ("master", true),
+            ("", false),
+            ("garbage", false),
+        ] {
+            assert_eq!(at_least(v, 3, 3), ok, "{v}");
+        }
+    }
+
+    #[test]
+    fn window_sizes_and_new_windows() {
+        let mut c = Controller::new(80, 24, 10);
+        // Before attaching, sizes are only remembered.
+        c.resize_window(WindowId(2), 40, 10);
+        assert!(c.take_output().is_empty());
+        c.handle(Item::Notification(Notification::SessionChanged {
+            session: SessionId(1),
+            name: "s".into(),
+        }));
+        let out = String::from_utf8(c.take_output()).unwrap();
+        assert!(out.contains("refresh-client -C @2:40x10\n"), "{out}");
+        // The same size again sends nothing; a new one does.
+        c.resize_window(WindowId(2), 40, 10);
+        assert!(c.take_output().is_empty());
+        c.resize_window(WindowId(2), 41, 10);
+        assert_eq!(c.take_output(), b"refresh-client -C @2:41x10\n");
+        c.new_window_for(9, Some("/srv/my app"));
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id}' -c '/srv/my app'\n"
+        );
+        c.swap_windows(WindowId(1), WindowId(2));
+        assert_eq!(c.take_output(), b"swap-window -d -s @1 -t @2\n");
+    }
+
+    #[test]
+    fn a_window_beside_a_pane_starts_in_its_folder() {
+        let mut c = Controller::new(80, 24, 0);
+        c.new_window_beside(4, PaneId(3), Some("~"));
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "display -p -t %3 '#{pane_current_path}'\n"
+        );
+        assert!(c.handle(reply(&["/srv/my app"])).is_empty());
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id}' -c '/srv/my app'\n"
+        );
+        assert_eq!(
+            c.handle(reply(&["@7"])),
+            vec![Event::WindowCreated {
+                token: 4,
+                window: WindowId(7)
+            }]
+        );
+        // tmux does not know: the fallback.
+        c.new_window_beside(5, PaneId(3), Some("~"));
+        c.take_output();
+        assert!(c.handle(reply(&[""])).is_empty());
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id}' -c '~'\n"
+        );
+    }
     use super::*;
 
     fn control(d: &mut Demux, s: &str) -> Vec<Item> {
@@ -1465,13 +1818,39 @@ mod tests {
         let lines: Vec<&str> = cmds.lines().collect();
         assert_eq!(lines[0], "refresh-client -C 100x30");
         assert!(lines[1].starts_with("display -p '#{version}"), "{cmds}");
-        assert!(lines[2].starts_with("list-windows -F '"), "{cmds}");
+        assert_eq!(
+            lines[2],
+            "refresh-client -B 'ferossh-layout::#{@ferossh-layout}'"
+        );
+        assert_eq!(lines[3], "show-options -v -q @ferossh-mode");
+        assert_eq!(lines[4], "show-options -v -q @ferossh-layout");
+        assert!(lines[5].starts_with("list-windows -F '"), "{cmds}");
         assert!(c.handle(reply(&[])).is_empty());
         assert_eq!(
             c.handle(reply(&["3.4 /tmp/tmux-1000/default"])),
             vec![Event::Server {
                 version: "3.4".into(),
                 socket: "/tmp/tmux-1000/default".into()
+            }]
+        );
+        // An older tmux without -B: no error.
+        let mut failed = reply(&["unknown flag -B"]);
+        if let Item::Reply(r) = &mut failed {
+            r.ok = false;
+        }
+        assert!(c.handle(failed).is_empty());
+        assert_eq!(
+            c.handle(reply(&["ferossh"])),
+            vec![Event::SessionOption {
+                name: "@ferossh-mode".into(),
+                value: Some("ferossh".into())
+            }]
+        );
+        assert_eq!(
+            c.handle(reply(&[])),
+            vec![Event::SessionOption {
+                name: "@ferossh-layout".into(),
+                value: None
             }]
         );
         let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 bash"]));
@@ -1547,6 +1926,14 @@ mod tests {
             vec![Event::WindowClosed(WindowId(1))]
         );
         assert_eq!(c.windows().len(), 1);
+        // A window whose last pane exited comes as unlinked (tmux 3.4); one
+        // of another session is not known here and changes nothing.
+        assert_eq!(
+            c.handle(note("%unlinked-window-close @0")),
+            vec![Event::WindowClosed(WindowId(0))]
+        );
+        assert!(c.windows().is_empty());
+        assert!(c.handle(note("%unlinked-window-close @9")).is_empty());
     }
 
     #[test]
@@ -1589,6 +1976,38 @@ mod tests {
     }
 
     #[test]
+    fn follows_the_saved_layout_and_sets_options() {
+        let mut c = Controller::new(80, 24, 0);
+        let text = "ferossh1 active=0 tab=r500(@1,@2)/@2";
+        assert_eq!(
+            c.handle(note(&format!(
+                "%subscription-changed ferossh-layout $0 - - - : {text}"
+            ))),
+            vec![Event::SessionOption {
+                name: "@ferossh-layout".into(),
+                value: Some(text.into())
+            }]
+        );
+        assert_eq!(
+            c.handle(note("%subscription-changed ferossh-layout $0 - - - : ")),
+            vec![Event::SessionOption {
+                name: "@ferossh-layout".into(),
+                value: None
+            }]
+        );
+        // Another subscription is not ours.
+        assert!(
+            c.handle(note("%subscription-changed other $0 - - - : x"))
+                .is_empty()
+        );
+        c.set_option(saved::OPTION, text);
+        assert_eq!(
+            c.take_output(),
+            format!("set-option -q @ferossh-layout '{text}'\n").into_bytes()
+        );
+    }
+
+    #[test]
     fn snapshot_of_alternate_screen_and_modes() {
         let snap = Snapshot {
             screen: vec![b"vim".to_vec()],
@@ -1598,6 +2017,51 @@ mod tests {
         assert_eq!(
             d.as_slice(),
             &b"$ vim\x1b[0m\x1b[?1049h\x1b[H\x1b[2Jvim\x1b[0m\x1b[1;10r\x1b[1;3H\x1b[?25l\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h"[..]
+        );
+    }
+
+    #[test]
+    fn sessions_switch_and_detach_others() {
+        let mut c = Controller::new(80, 24, 0);
+        c.handle(note("%session-changed $1 it's"));
+        c.take_output();
+        // refresh-client -C, display (server), refresh-client -B, two
+        // show-options, list-windows.
+        for _ in 0..6 {
+            c.handle(reply(&[]));
+        }
+        c.list_sessions();
+        assert_eq!(c.take_output(), b"list-sessions -F '#{session_name}'\n");
+        assert_eq!(
+            c.handle(reply(&["main", "it's", "x\x1b[2J"])),
+            vec![Event::Sessions(vec![
+                "main".into(),
+                "it's".into(),
+                "x[2J".into()
+            ])]
+        );
+        c.switch_session("main");
+        assert_eq!(c.take_output(), b"switch-client -t '=main'\n");
+        c.handle(reply(&[]));
+        c.new_session();
+        assert_eq!(c.take_output(), b"new-session -d -P -F '#{session_name}'\n");
+        assert!(c.handle(reply(&["3"])).is_empty());
+        assert_eq!(c.take_output(), b"switch-client -t '=3'\n");
+        c.handle(reply(&[]));
+        c.detach_others();
+        assert_eq!(c.take_output(), b"display -p '#{client_name}'\n");
+        assert!(c.handle(reply(&["/dev/pts/1"])).is_empty());
+        assert_eq!(
+            c.take_output(),
+            b"list-clients -t '=it'\\''s' -F '#{client_name}'\n"
+        );
+        assert_eq!(
+            c.handle(reply(&["/dev/pts/1", "/dev/pts/4", "client-77"])),
+            vec![Event::DetachedOthers(2)]
+        );
+        assert_eq!(
+            c.take_output(),
+            b"detach-client -t '/dev/pts/4'\ndetach-client -t 'client-77'\n"
         );
     }
 }

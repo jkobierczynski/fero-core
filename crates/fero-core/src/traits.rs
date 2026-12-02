@@ -107,8 +107,9 @@ impl Storage for MemoryStorage {
 
 /// Identifies a secret the application may remember for the user.
 ///
-/// Passwords are never stored (see the security requirements); only key
-/// passphrases, and only when the user asks for it.
+/// Passwords are never stored (see the security requirements): only key
+/// passphrases, when the user asks for it, and random keys the
+/// application makes to encrypt its own files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SecretId {
@@ -119,6 +120,9 @@ pub enum SecretId {
         /// SHA-256 fingerprint of the key.
         fingerprint: String,
     },
+    /// A random key the application encrypts its command history with,
+    /// so the history files read only where this secret is kept.
+    HistoryKey,
 }
 
 impl SecretId {
@@ -128,6 +132,7 @@ impl SecretId {
     pub fn account(&self) -> String {
         match self {
             SecretId::KeyPassphrase { fingerprint } => format!("key-passphrase:{fingerprint}"),
+            SecretId::HistoryKey => "command-history-key".to_owned(),
         }
     }
 }

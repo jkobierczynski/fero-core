@@ -663,3 +663,69 @@ fn routes_resolve_through_the_config() {
     }
     assert!(list.jump_chain(&l).is_err());
 }
+
+#[test]
+fn older_algorithms_in_the_config_turn_the_legacy_switch_on() {
+    let p = |text: &str| {
+        profile_for(text, "old", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .legacy_algorithms
+    };
+    assert!(p(
+        "Host old\n  KexAlgorithms +diffie-hellman-group14-sha256\n"
+    ));
+    assert!(p("Host old\n  Ciphers aes128-ctr,aes256-gcm@openssh.com\n"));
+    assert!(p("Host old\n  MACs ^hmac-sha2-256\n"));
+    assert!(!p("Host old\n  KexAlgorithms curve25519-sha256\n"));
+    assert!(!p("Host old\n  Ciphers -aes128-ctr\n"));
+    // SHA-1 and CBC stay off, and do not turn the switch on.
+    assert!(!p(
+        "Host old\n  KexAlgorithms +diffie-hellman-group1-sha1\n  Ciphers +aes128-cbc\n"
+    ));
+    // The first value counts, as in OpenSSH.
+    assert!(!p(
+        "Host old\n  Ciphers aes256-gcm@openssh.com\nHost *\n  Ciphers +aes128-ctr\n"
+    ));
+}
+
+#[test]
+fn forward_x11_from_the_config() {
+    let p = |text: &str| {
+        profile_for(text, "h", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .forward_x11
+    };
+    assert!(p("Host h\n  ForwardX11 yes\n"));
+    assert!(!p("Host h\n  ForwardX11 no\nHost *\n  ForwardX11 yes\n"));
+    assert!(!p("Host h\n  User x\n"));
+}
+
+#[test]
+fn update_host_keys_from_the_config() {
+    let p = |text: &str| {
+        profile_for(text, "h", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .update_host_keys
+    };
+    assert!(p("Host h\n  User x\n"));
+    assert!(p("Host h\n  UpdateHostKeys ask\n"));
+    assert!(!p("Host h\n  UpdateHostKeys no\n"));
+}
+
+#[test]
+fn verify_host_key_dns_from_the_config() {
+    use crate::config::VerifyHostKeyDns as V;
+    let p = |text: &str| {
+        profile_for(text, "h", &NoIncludes, &CTX, None)
+            .unwrap()
+            .profile
+            .verify_host_key_dns
+    };
+    assert_eq!(p("Host h\n  User x\n"), V::No);
+    assert_eq!(p("Host h\n  VerifyHostKeyDNS ask\n"), V::Ask);
+    assert_eq!(p("Host h\n  VerifyHostKeyDNS yes\n"), V::Yes);
+    assert_eq!(p("Host h\n  VerifyHostKeyDNS no\n"), V::No);
+}

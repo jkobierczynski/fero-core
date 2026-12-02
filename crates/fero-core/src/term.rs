@@ -21,10 +21,13 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Osc52, Term};
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Handler, NamedPrivateMode, Processor};
 
 use crate::sanitize;
+
+mod input;
+pub use input::{InputLine, InputMark};
 
 /// Re-export, so renderers use the same version as the core.
 pub use alacritty_terminal;
@@ -152,7 +155,119 @@ pub struct Terminal {
     term: Term<Listener>,
     parser: Processor,
     pending: Arc<Mutex<Pending>>,
+    mouse_off: MouseOff,
+    alt_switch: AltSwitch,
+    /// Long lines wrap onto the next row (the default). Off, the main
+    /// screen's grid is [`NO_WRAP_COLS`] wide (the server is still told
+    /// the view's width) and auto-wrap is held off there, so a long line
+    /// stays one row that the view scrolls across. Full-screen programs
+    /// on the alternate screen get a grid as wide as the view and the
+    /// wrapping they ask for.
+    wrap: bool,
+    /// Auto-wrap is off because `wrap` is, not because the server turned
+    /// it off: it goes back on with `wrap` or the alternate screen.
+    wrap_held: bool,
+    /// The view's width in cells, which the server is told; the grid is
+    /// wider while wrapping is off.
+    view_cols: usize,
+    /// How many columns the view is scrolled right (wrapping off only).
+    hscroll: usize,
+    /// How many times output was fed in ([`Self::output_count`]).
+    fed: u64,
 }
+
+/// How wide a line can get with wrapping off: the rest is cut. Each line
+/// of the scrollback then takes this many cells.
+pub const NO_WRAP_COLS: usize = 512;
+
+/// Finds the sequences that turn a mouse mode off (`CSI ? 1000 l` and
+/// kin). In xterm and tmux turning off any one of them stops mouse
+/// reporting; the parser only drops the one named, so a program that
+/// turned on two (htop: clicks and motion) and off one leaves the shell
+/// getting mouse reports as text. Tracked across reads.
+#[derive(Debug, Default)]
+struct MouseOff {
+    state: u8,
+    param: u32,
+    hit: bool,
+}
+
+impl MouseOff {
+    /// Feed one byte; `true` right after a sequence that turns mouse
+    /// reporting off.
+    fn feed(&mut self, b: u8) -> bool {
+        match (self.state, b) {
+            (_, 0x1b) => self.state = 1,
+            (1, b'[') => self.state = 2,
+            (2, b'?') => {
+                self.state = 3;
+                self.param = 0;
+                self.hit = false;
+            }
+            (3, b'0'..=b'9') => {
+                self.param = self
+                    .param
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(b - b'0'));
+            }
+            (3, b';') => {
+                self.hit |= matches!(self.param, 9 | 1000..=1003);
+                self.param = 0;
+            }
+            (3, b'l') => {
+                self.state = 0;
+                return self.hit || matches!(self.param, 9 | 1000..=1003);
+            }
+            _ => self.state = 0,
+        }
+        false
+    }
+}
+
+/// Finds the sequences that switch to or from the alternate screen
+/// (`CSI ? 1049 h` and kin), so the grid can take the screen's width
+/// before the text after them is written. Tracked across reads.
+#[derive(Debug, Default)]
+struct AltSwitch {
+    state: u8,
+    param: u32,
+    hit: bool,
+}
+
+impl AltSwitch {
+    /// Feed one byte; `true` right after a sequence that switches screens.
+    fn feed(&mut self, b: u8) -> bool {
+        let alt = |p: u32| matches!(p, 47 | 1047 | 1049);
+        match (self.state, b) {
+            (_, 0x1b) => self.state = 1,
+            (1, b'[') => self.state = 2,
+            (2, b'?') => {
+                self.state = 3;
+                self.param = 0;
+                self.hit = false;
+            }
+            (3, b'0'..=b'9') => {
+                self.param = self
+                    .param
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(b - b'0'));
+            }
+            (3, b';') => {
+                self.hit |= alt(self.param);
+                self.param = 0;
+            }
+            (3, b'h' | b'l') => {
+                self.state = 0;
+                return self.hit || alt(self.param);
+            }
+            _ => self.state = 0,
+        }
+        false
+    }
+}
+
+/// All the mouse tracking modes off.
+const ALL_MOUSE_OFF: &[u8] = b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
 
 impl std::fmt::Debug for Terminal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -181,23 +296,196 @@ impl Terminal {
             pending: pending.clone(),
             settings,
         };
-        let term = Term::new(config, &size(cols, rows), listener);
+        let size = size(cols, rows);
+        let term = Term::new(config, &size, listener);
         Self {
             term,
             parser: Processor::new(),
             pending,
+            mouse_off: MouseOff::default(),
+            alt_switch: AltSwitch::default(),
+            wrap: true,
+            wrap_held: false,
+            view_cols: size.cols,
+            hscroll: 0,
+            fed: 0,
+        }
+    }
+
+    /// Whether long lines wrap onto the next row (on unless
+    /// [`Self::set_wrap`] turned it off).
+    #[must_use]
+    pub fn wraps(&self) -> bool {
+        self.wrap
+    }
+
+    /// Turn wrapping long lines on or off. Off, a line longer than the
+    /// view stays one row (up to [`NO_WRAP_COLS`] cells), which
+    /// [`Self::scroll_columns`] moves across; lines wrapped before are
+    /// joined again. On again, long lines wrap. The server is told the
+    /// view's width either way ([`Self::cols`]).
+    pub fn set_wrap(&mut self, on: bool) {
+        if self.wrap != on {
+            self.wrap = on;
+            self.fit_grid();
+        }
+    }
+
+    /// How wide the grid should be now: wider than the view only while
+    /// wrapping is off and the main screen is up.
+    fn grid_cols(&self) -> usize {
+        if self.wrap || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.view_cols
+        } else {
+            self.view_cols.max(NO_WRAP_COLS)
+        }
+    }
+
+    /// Size the grid for the wrap setting and the screen up, and keep
+    /// auto-wrap off while wrapping is off on the main screen (putting it
+    /// back on after, if it was held off here). Lines reflow as on any
+    /// resize.
+    fn fit_grid(&mut self) {
+        let cols = self.grid_cols();
+        if cols != self.term.columns() {
+            let rows = self.term.screen_lines();
+            self.term.resize(Size { cols, rows });
+        }
+        let wrapping = self.term.mode().contains(TermMode::LINE_WRAP);
+        if cols > self.view_cols {
+            // Held off here only if it was on: a server that turned it off
+            // itself keeps it off after.
+            if wrapping {
+                self.term
+                    .unset_private_mode(NamedPrivateMode::LineWrap.into());
+                self.wrap_held = true;
+            }
+        } else if self.wrap_held {
+            self.wrap_held = false;
+            if !wrapping {
+                self.term
+                    .set_private_mode(NamedPrivateMode::LineWrap.into());
+            }
+        }
+        self.hscroll = self.hscroll.min(cols - self.view_cols);
+    }
+
+    /// How far the view is scrolled right, in columns (0 unless wrapping
+    /// is off).
+    #[must_use]
+    pub fn hscroll(&self) -> usize {
+        self.hscroll
+    }
+
+    /// How wide the grid is: [`Self::cols`], or [`NO_WRAP_COLS`] while
+    /// wrapping is off on the main screen. Grid positions (selections,
+    /// search matches, the cursor) are in these columns.
+    #[must_use]
+    pub fn grid_columns(&self) -> usize {
+        self.term.columns()
+    }
+
+    /// How wide the lines in view are, in columns: at least the view's
+    /// width, and wider only while wrapping is off and a line in view (or
+    /// the view itself) reaches past its right edge.
+    #[must_use]
+    pub fn line_width(&self) -> usize {
+        let cols = self.term.columns();
+        if cols <= self.view_cols {
+            return self.view_cols;
+        }
+        let grid = self.term.grid();
+        let offset = i32::try_from(grid.display_offset()).unwrap_or(0);
+        let mut widest = self.view_cols.max(self.hscroll + self.view_cols);
+        for y in 0..grid.screen_lines() {
+            let Ok(y) = i32::try_from(y) else { break };
+            let row = &grid[Line(y - offset)];
+            if let Some(end) = (widest..cols).rev().find(|&x| !is_blank(&row[Column(x)])) {
+                widest = end + 1;
+            }
+        }
+        widest.min(cols)
+    }
+
+    /// Scroll the view `cols` columns right (left when negative), within
+    /// the lines in view. Does nothing while long lines wrap.
+    pub fn scroll_columns(&mut self, cols: i32) {
+        let room = self.line_width() - self.view_cols;
+        let to = i64::try_from(self.hscroll).unwrap_or(0) + i64::from(cols);
+        self.hscroll = usize::try_from(to.max(0)).unwrap_or(0).min(room);
+    }
+
+    /// Scroll the view right to column `col` (as far as the lines go).
+    pub fn set_hscroll(&mut self, col: usize) {
+        let room = self.line_width() - self.view_cols;
+        self.hscroll = col.min(room);
+    }
+
+    /// Scroll the view across so that grid column `col` shows, if it does
+    /// not (a search match, a selection).
+    pub fn reveal_column(&mut self, col: usize) {
+        if col < self.hscroll {
+            self.hscroll = col;
+        } else if col >= self.hscroll + self.view_cols {
+            self.hscroll = col + 1 - self.view_cols;
+        }
+        self.hscroll = self
+            .hscroll
+            .min(self.term.columns().saturating_sub(self.view_cols));
+    }
+
+    /// Scroll the view across to the cursor, for typing: back to the left
+    /// edge when the cursor fits there.
+    pub fn reveal_cursor(&mut self) {
+        if self.hscroll == 0 {
+            return;
+        }
+        let col = self.term.grid().cursor.point.column.0;
+        if col < self.view_cols {
+            self.hscroll = 0;
+        } else {
+            self.reveal_column(col);
         }
     }
 
     /// Process output from the server.
     pub fn advance(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.term, bytes);
+        self.fed = self.fed.wrapping_add(1);
+        let mut from = 0;
+        for (i, b) in bytes.iter().enumerate() {
+            let mouse_off = self.mouse_off.feed(*b);
+            let switched = self.alt_switch.feed(*b) && !self.wrap;
+            if mouse_off || switched {
+                self.parser.advance(&mut self.term, &bytes[from..=i]);
+                from = i + 1;
+            }
+            if mouse_off {
+                self.parser.advance(&mut self.term, ALL_MOUSE_OFF);
+            }
+            if switched {
+                // Word wrap off: the alternate screen gets the view's width
+                // (and auto-wrap) before what is written on it, the main
+                // screen its wide grid back.
+                self.fit_grid();
+            }
+        }
+        self.parser.advance(&mut self.term, &bytes[from..]);
+        // Anything else that changed screens (a reset): fit again.
+        if !self.wrap {
+            self.fit_grid();
+        }
     }
 
     /// Resize the screen. Send the new size to the server too
     /// ([`crate::ssh::Channel::resize`]).
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.term.resize(size(cols, rows));
+        let size = size(cols, rows);
+        self.view_cols = size.cols;
+        self.term.resize(Size {
+            cols: self.grid_cols(),
+            rows: size.rows,
+        });
+        self.fit_grid();
     }
 
     /// Bytes the terminal wants to send back to the server (replies to
@@ -217,10 +505,11 @@ impl Terminal {
             .unwrap_or_default()
     }
 
-    /// Number of columns.
+    /// Number of columns in view, as the server is told them (the grid
+    /// is wider while wrapping is off: [`Self::grid_columns`]).
     #[must_use]
     pub fn cols(&self) -> usize {
-        self.term.columns()
+        self.view_cols
     }
 
     /// Number of visible rows.
@@ -238,6 +527,11 @@ impl Terminal {
     /// Scroll the view by `lines` (positive = back into history).
     pub fn scroll(&mut self, lines: i32) {
         self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Forget the scrollback (the screen stays), as `CSI 3 J` does.
+    pub fn clear_scrollback(&mut self) {
+        self.term.grid_mut().clear_history();
     }
 
     /// Scroll the view back to the live screen.
@@ -346,6 +640,16 @@ impl Terminal {
     }
 }
 
+/// An empty cell: a space or nothing, on the default background.
+fn is_blank(cell: &alacritty_terminal::term::cell::Cell) -> bool {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    (cell.c == ' ' || cell.c == '\0')
+        && cell.bg == Color::Named(NamedColor::Background)
+        && !cell
+            .flags
+            .intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+}
+
 fn size(cols: u16, rows: u16) -> Size {
     Size {
         cols: usize::from(cols.max(1)),
@@ -356,10 +660,117 @@ fn size(cols: u16, rows: u16) -> Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::term::TermMode;
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
     fn term(cols: u16, rows: u16) -> Terminal {
         Terminal::new(cols, rows, TerminalSettings::default())
+    }
+
+    #[test]
+    fn clears_the_scrollback_but_not_the_screen() {
+        let mut t = Terminal::new(10, 3, TerminalSettings::default());
+        for i in 0..10 {
+            t.advance(format!("line{i}\r\n").as_bytes());
+        }
+        assert!(t.history_size() > 0);
+        t.clear_scrollback();
+        assert_eq!(t.history_size(), 0);
+        assert_eq!(t.screen_lines()[0], "line8");
+    }
+
+    #[test]
+    fn word_wrap_off_keeps_long_lines_on_one_row() {
+        let mut t = term(20, 5);
+        t.advance(b"one\r\n");
+        t.advance(&[b'x'; 50]);
+        t.advance(b"\r\nend");
+        // Wrapped: 50 x's take three rows.
+        assert_eq!(t.screen_lines()[1].len(), 20);
+        assert_eq!(t.screen_lines()[4], "end");
+        assert_eq!(t.line_width(), 20);
+        t.set_wrap(false);
+        assert!(!t.wraps());
+        // The server still sees 20 columns; the grid is wider.
+        assert_eq!(t.cols(), 20);
+        assert_eq!(t.grid_columns(), NO_WRAP_COLS);
+        let lines = t.screen_lines();
+        let x = lines.iter().position(|l| l.starts_with('x')).unwrap();
+        assert_eq!(lines[x].len(), 50, "joined again: {lines:?}");
+        assert_eq!(lines[x + 1], "end");
+        assert_eq!(t.line_width(), 50);
+        // New long lines stay one row too.
+        t.advance(b"\r\n");
+        t.advance(&[b'y'; 30]);
+        let lines = t.screen_lines();
+        assert!(
+            lines.iter().any(|l| l.len() == 30 && l.starts_with('y')),
+            "{lines:?}"
+        );
+        // Scrolling across stops at the widest line in view.
+        t.scroll_columns(100);
+        assert_eq!(t.hscroll(), 30);
+        t.scroll_columns(-10);
+        assert_eq!(t.hscroll(), 20);
+        // Typing at the cursor (column 30) brings it into view.
+        t.reveal_cursor();
+        assert_eq!(t.hscroll(), 20, "in view already");
+        t.set_hscroll(5);
+        t.reveal_cursor();
+        assert_eq!(t.hscroll(), 11);
+        t.set_hscroll(0);
+        assert_eq!(t.hscroll(), 0);
+        // Resizing keeps it off; on again, long lines wrap again.
+        t.resize(25, 5);
+        assert_eq!((t.cols(), t.grid_columns()), (25, NO_WRAP_COLS));
+        t.set_wrap(true);
+        assert_eq!(t.grid_columns(), 25);
+        assert_eq!(t.hscroll(), 0);
+        assert!(t.screen_lines().iter().all(|l| l.len() <= 25));
+        assert!(t.term().mode().contains(TermMode::LINE_WRAP));
+    }
+
+    #[test]
+    fn full_screen_programs_get_the_view_width() {
+        let mut t = term(20, 5);
+        t.set_wrap(false);
+        assert!(!t.term().mode().contains(TermMode::LINE_WRAP));
+        // The text in the same read as the switch wraps at the view's width.
+        let mut bytes = b"\x1b[?1049h".to_vec();
+        bytes.extend([b'z'; 25]);
+        t.advance(&bytes);
+        assert_eq!(t.grid_columns(), 20);
+        assert!(t.term().mode().contains(TermMode::LINE_WRAP));
+        assert_eq!(t.screen_lines()[0].len(), 20);
+        assert_eq!(t.screen_lines()[1], "zzzzz");
+        t.advance(b"\x1b[?1049l");
+        assert_eq!(t.grid_columns(), NO_WRAP_COLS);
+        assert!(!t.term().mode().contains(TermMode::LINE_WRAP));
+        // A server that turned auto-wrap off itself keeps it off.
+        let mut t = term(20, 5);
+        t.advance(b"\x1b[?7l");
+        t.set_wrap(false);
+        t.set_wrap(true);
+        assert!(!t.term().mode().contains(TermMode::LINE_WRAP));
+    }
+
+    #[test]
+    fn turning_one_mouse_mode_off_turns_them_all_off() {
+        let mut t = term(10, 3);
+        // As htop: clicks and motion, SGR; then off by clicks only, split
+        // over two reads.
+        t.advance(b"\x1b[?1000h\x1b[?1003h\x1b[?1006h");
+        assert!(t.term().mode().intersects(TermMode::MOUSE_MODE));
+        t.advance(b"\x1b[?1006;10");
+        t.advance(b"00l");
+        assert!(!t.term().mode().intersects(TermMode::MOUSE_MODE));
+        assert!(!t.term().mode().contains(TermMode::SGR_MOUSE));
+        // Turned on again after, in the same read: on.
+        t.advance(b"\x1b[?1000lx\x1b[?1002h");
+        assert!(t.term().mode().contains(TermMode::MOUSE_DRAG));
+        // Other modes off leave the mouse alone.
+        t.advance(b"\x1b[?1049l\x1b[?25l");
+        assert!(t.term().mode().contains(TermMode::MOUSE_DRAG));
     }
 
     #[test]

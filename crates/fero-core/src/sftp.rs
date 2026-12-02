@@ -235,6 +235,19 @@ impl Sftp {
         self.inner.rename(from, to).await.map_err(map_err)
     }
 
+    /// Set the permission bits of `path` (`mode & 0o7777`; the file type
+    /// bits are not sent). Symbolic links are followed, as with `chmod`.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn set_permissions(&self, path: &str, mode: u32) -> Result<()> {
+        let attrs = FileAttributes {
+            permissions: Some(mode & 0o7777),
+            ..FileAttributes::empty()
+        };
+        self.inner.set_metadata(path, attrs).await.map_err(map_err)
+    }
+
     /// Copy the remote file at `path`, starting at byte `offset`, into
     /// `local`. To resume a download, open the local file for appending and
     /// pass its current length as `offset`.

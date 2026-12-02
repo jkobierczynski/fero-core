@@ -19,6 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::forward::{Forward, ForwardError, MAX_FORWARDS};
+use crate::serial::LineSettings;
 use crate::ssh::{AlgorithmPolicy, ConnectOptions};
 
 /// How a profile authenticates first. If that fails and the server offers
@@ -87,6 +88,11 @@ pub struct Profile {
     /// default; `ssh-rsa` with SHA-1 is never allowed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_rsa_sha2: bool,
+    /// Also offer older algorithms (ECDH over NIST curves, DH groups 14/16/18,
+    /// AES-CTR, plain HMAC-SHA2) for servers with nothing newer. Off by
+    /// default; still no SHA-1, CBC or DSA.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_algorithms: bool,
     /// Keepalive interval in seconds; 0 turns keepalives off.
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u32,
@@ -119,6 +125,17 @@ pub struct Profile {
     /// shell exits or the server ends the session). On by default.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub auto_reconnect: bool,
+    /// Keep `known_hosts` up to date with the host keys the server lists
+    /// after the login (OpenSSH's `UpdateHostKeys`): new keys once the
+    /// server proved it holds them, and keys it no longer has removed. See
+    /// [`Session::host_key_update`](crate::ssh::Session::host_key_update).
+    /// On by default, as in OpenSSH.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub update_host_keys: bool,
+    /// Look the host key up in DNS (SSHFP records, OpenSSH's
+    /// `VerifyHostKeyDNS`). See [`crate::sshfp`]. Off by default.
+    #[serde(default, skip_serializing_if = "VerifyHostKeyDns::is_no")]
+    pub verify_host_key_dns: VerifyHostKeyDns,
     /// Keep a log of the session's terminal output from the moment it
     /// connects. Where and how is up to the application. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +147,90 @@ pub struct Profile {
     /// what is answered on them is up to the application.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_agent: bool,
+    /// Forward X11 to the local display (`ForwardX11`): X programs started
+    /// on the server show here, and can see what other X programs here
+    /// show and type. Off by default. fero-core only accepts the server's
+    /// X11 channels when the application asks for them
+    /// ([`Session::accept_x11`](crate::ssh::Session::accept_x11)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_x11: bool,
+    /// What the connection is for once logged in: a terminal (the
+    /// default) or file transfer only. See [`Kind`].
+    #[serde(default, skip_serializing_if = "Kind::is_terminal")]
+    pub kind: Kind,
+    /// Where the login password comes from instead of the prompt: a
+    /// password manager's command line (1Password's `op`, Bitwarden's
+    /// `bw`, KeePassXC's `keepassxc-cli`, `pass`), of which the first line
+    /// it prints is the password. Empty: ask. fero-core never runs it; the
+    /// application splits it into a program and arguments (no shell), and
+    /// runs it only after the user allowed the line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_command: String,
+    /// How the serial line is set up, for a [`Kind::Serial`] profile
+    /// (whose port is in [`Profile::host`]). Written like
+    /// `115200,8N1,rtscts`; see [`crate::serial`].
+    #[serde(default, skip_serializing_if = "LineSettings::is_default")]
+    pub serial: LineSettings,
+}
+
+/// What a connection opens once logged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Kind {
+    /// A shell in a terminal (or the profile's tmux session).
+    #[default]
+    Terminal,
+    /// File transfer only: no shell is asked for, only SFTP channels (and
+    /// the profile's forwards). For accounts that can only move files
+    /// (`ForceCommand internal-sftp`), as `sftp://` addresses open.
+    Sftp,
+    /// A terminal on a serial port, not SSH: [`Profile::host`] is the
+    /// port (`COM3`, `/dev/ttyUSB0`) and [`Profile::serial`] the line.
+    /// The SSH fields are not used.
+    Serial,
+    /// A Telnet terminal (RFC 854), not SSH, for old network gear and
+    /// console servers: [`Profile::host`] and [`Profile::port`] (23 by
+    /// default). Nothing is encrypted; the application should say so.
+    /// The other SSH fields are not used.
+    Telnet,
+}
+
+impl Kind {
+    /// The default, a terminal.
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+    pub fn is_terminal(&self) -> bool {
+        *self == Self::Terminal
+    }
+
+    /// Whether the connection is SSH (a terminal or SFTP), so the SSH
+    /// fields apply.
+    #[must_use]
+    pub fn is_ssh(self) -> bool {
+        matches!(self, Self::Terminal | Self::Sftp)
+    }
+}
+
+/// Whether to look host keys up in DNS (SSHFP), as OpenSSH's
+/// `VerifyHostKeyDNS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyHostKeyDns {
+    /// Do not look.
+    #[default]
+    No,
+    /// Look, and show what DNS says when asking about an unknown key.
+    Ask,
+    /// Look; a match DNSSEC validated is trusted without asking for a key
+    /// not yet known. Anything else is shown when asking.
+    Yes,
+}
+
+impl VerifyHostKeyDns {
+    fn is_no(&self) -> bool {
+        *self == Self::No
+    }
 }
 
 fn yes() -> bool {
@@ -222,6 +323,13 @@ pub enum ProfileError {
     /// A jump host after the first has a proxy, which would not be used.
     #[error("jump host {0} has a proxy, but only the first jump host is reached through one")]
     ProxyNotFirst(String),
+    /// The password command holds a line break or another control
+    /// character.
+    #[error("the password command must be one line")]
+    InvalidPasswordCommand,
+    /// A serial profile's port is not `COM1`..`COM256` or a `/dev/` path.
+    #[error("the serial port must be COM1 to COM256 or a /dev/ path")]
+    InvalidSerialPort,
 }
 
 impl Profile {
@@ -238,6 +346,7 @@ impl Profile {
             user: user.into(),
             auth: AuthPreference::Agent,
             allow_rsa_sha2: false,
+            legacy_algorithms: false,
             keepalive_secs: default_keepalive(),
             tmux_session: String::new(),
             jump: Vec::new(),
@@ -245,9 +354,40 @@ impl Profile {
             proxy_command: Vec::new(),
             forwards: Vec::new(),
             forward_agent: false,
+            forward_x11: false,
             auto_reconnect: true,
+            update_host_keys: true,
+            verify_host_key_dns: VerifyHostKeyDns::No,
             log_session: false,
+            kind: Kind::Terminal,
+            password_command: String::new(),
+            serial: LineSettings::default(),
         }
+    }
+
+    /// A serial console profile: `port` (`COM3`, `/dev/ttyUSB0`) with
+    /// `settings`.
+    #[must_use]
+    pub fn serial(
+        name: impl Into<String>,
+        port: impl Into<String>,
+        settings: LineSettings,
+    ) -> Self {
+        let mut p = Self::new(name, port, "");
+        p.kind = Kind::Serial;
+        p.serial = settings;
+        p.auto_reconnect = false;
+        p
+    }
+
+    /// A Telnet profile for `host` on `port` (usually 23).
+    #[must_use]
+    pub fn telnet(name: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        let mut p = Self::new(name, host, "");
+        p.kind = Kind::Telnet;
+        p.port = port;
+        p.auto_reconnect = false;
+        p
     }
 
     /// A random 128-bit identifier as 32 hex digits.
@@ -266,6 +406,37 @@ impl Profile {
     /// # Errors
     /// The first problem found.
     pub fn validate(&self) -> Result<(), ProfileError> {
+        match self.kind {
+            Kind::Serial => {
+                return if self.host.trim().is_empty() {
+                    Err(ProfileError::EmptyHost)
+                } else if crate::serial::valid_port(&self.host) {
+                    Ok(())
+                } else {
+                    Err(ProfileError::InvalidSerialPort)
+                };
+            }
+            Kind::Telnet => {
+                let host = self.host.trim();
+                if host.is_empty() {
+                    return Err(ProfileError::EmptyHost);
+                }
+                if host.starts_with('-')
+                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(ProfileError::InvalidHost);
+                }
+                if self.user.chars().any(char::is_control) {
+                    return Err(ProfileError::InvalidUser);
+                }
+                return if self.port == 0 {
+                    Err(ProfileError::InvalidPort)
+                } else {
+                    Ok(())
+                };
+            }
+            Kind::Terminal | Kind::Sftp => {}
+        }
         let host = self.host.trim();
         if host.is_empty() {
             return Err(ProfileError::EmptyHost);
@@ -293,6 +464,9 @@ impl Profile {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ProfileError::InvalidTmuxSession);
+        }
+        if self.password_command.chars().any(char::is_control) {
+            return Err(ProfileError::InvalidPasswordCommand);
         }
         if self.jump.len() > MAX_JUMPS {
             return Err(ProfileError::TooManyJumps);
@@ -350,9 +524,16 @@ impl Profile {
             .then(|| format!("tmux -CC new-session -A -s {name}"))
     }
 
-    /// `user@host` or `user@host:port`, for display.
+    /// `user@host` or `user@host:port`, for display; a serial console's
+    /// port (`COM3`) and `telnet://host` (`:port` when not 23) for those.
     #[must_use]
     pub fn destination(&self) -> String {
+        match self.kind {
+            Kind::Serial => return self.host.trim().to_owned(),
+            Kind::Telnet if self.port == 23 => return format!("telnet://{}", self.host.trim()),
+            Kind::Telnet => return format!("telnet://{}:{}", self.host.trim(), self.port),
+            _ => {}
+        }
         if self.port == 22 {
             format!("{}@{}", self.user.trim(), self.host.trim())
         } else {
@@ -364,7 +545,11 @@ impl Profile {
     #[must_use]
     pub fn connect_options(&self) -> ConnectOptions {
         let mut o = ConnectOptions::new(self.host.trim(), self.port, self.user.trim())
-            .with_algorithms(AlgorithmPolicy::default().with_rsa_sha2(self.allow_rsa_sha2));
+            .with_algorithms(
+                AlgorithmPolicy::default()
+                    .with_rsa_sha2(self.allow_rsa_sha2)
+                    .with_legacy(self.legacy_algorithms),
+            );
         o.keepalive_interval =
             (self.keepalive_secs > 0).then(|| Duration::from_secs(u64::from(self.keepalive_secs)));
         o
@@ -547,6 +732,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serial_and_telnet_profiles() {
+        let s = Profile::serial(
+            "switch",
+            "/dev/ttyUSB0",
+            crate::serial::LineSettings::parse("115200").unwrap(),
+        );
+        assert_eq!(s.validate(), Ok(()));
+        let text = toml::to_string(&s).unwrap();
+        assert!(text.contains("kind = \"serial\""), "{text}");
+        assert!(text.contains("serial = \"115200,8N1,none\""), "{text}");
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back.serial.speed, 115_200);
+        assert_eq!(back.kind, Kind::Serial);
+        let mut bad = s.clone();
+        bad.host = "/etc/passwd".into();
+        assert_eq!(bad.validate(), Err(ProfileError::InvalidSerialPort));
+
+        let t = Profile::telnet("router", "10.0.0.1", 23);
+        assert_eq!(t.validate(), Ok(()), "no user needed");
+        assert!(!t.kind.is_ssh());
+        let back: Profile = toml::from_str(&toml::to_string(&t).unwrap()).unwrap();
+        assert_eq!((back.kind, back.port), (Kind::Telnet, 23));
+        assert_eq!(s.destination(), "/dev/ttyUSB0");
+        assert_eq!(t.destination(), "telnet://10.0.0.1");
+        // An SSH profile does not write the serial line.
+        assert!(
+            !toml::to_string(&Profile::new("a", "h", "u"))
+                .unwrap()
+                .contains("serial")
+        );
+    }
+
+    #[test]
+    fn kind_is_saved_only_when_not_a_terminal() {
+        let mut p = Profile::new("files", "files.example.org", "up");
+        assert!(!toml::to_string(&p).unwrap().contains("kind"));
+        p.kind = Kind::Sftp;
+        let text = toml::to_string(&p).unwrap();
+        assert!(text.contains("kind = \"sftp\""), "{text}");
+        assert_eq!(toml::from_str::<Profile>(&text).unwrap(), p);
+        // A file from before the field: a terminal.
+        let old = text.replace("kind = \"sftp\"\n", "");
+        assert_eq!(
+            toml::from_str::<Profile>(&old).unwrap().kind,
+            Kind::Terminal
+        );
+    }
+
+    #[test]
     fn proxy_is_saved_as_its_url_and_checked() {
         let mut p = Profile::new("web", "web.example.org", "jurgen");
         p.proxy = crate::proxy::ProxyServer::parse("socks5://me@proxy:1080");
@@ -628,6 +862,21 @@ mod tests {
         let text = toml::to_string(&off).unwrap();
         assert!(text.contains("auto_reconnect = false"), "{text}");
         assert!(!toml::to_string(m).unwrap().contains("auto_reconnect"));
+        assert!(m.password_command.is_empty());
+        assert!(!toml::to_string(m).unwrap().contains("password_command"));
+        let mut cmd = m.clone();
+        cmd.password_command = "bw get password %n".into();
+        let back: ProfileList = toml::from_str(
+            &toml::to_string(&ProfileList {
+                version: 1,
+                profiles: vec![cmd.clone()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.profiles[0].password_command, "bw get password %n");
+        cmd.password_command = "bw get\npassword".into();
+        assert_eq!(cmd.validate(), Err(ProfileError::InvalidPasswordCommand));
     }
 
     #[test]

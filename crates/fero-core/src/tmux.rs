@@ -753,6 +753,9 @@ pub enum Event {
     /// The server's sessions, for picking one ([`Controller::list_sessions`]),
     /// sanitised, in tmux's order.
     Sessions(Vec<String>),
+    /// The session's key settings ([`Controller::read_keys`]): tmux's
+    /// expansion of [`KEYS_FORMAT`], sanitised to one line.
+    Keys(String),
     /// Other clients were detached from the session
     /// ([`Controller::detach_others`]): how many.
     DetachedOthers(usize),
@@ -814,12 +817,18 @@ enum Expect {
     PaneCwd(u64, Option<String>),
     /// `show-options -v -q` of this session option.
     SessionOption(String),
+    /// `display -p` with [`KEYS_FORMAT`].
+    Keys,
     /// Nothing to do with the reply, not even an error (for commands
     /// older tmux may not know).
     Quiet,
 }
 
 const SERVER_FORMAT: &str = "#{version} #{socket_path}";
+
+/// The session's key settings, as [`Controller::read_keys`] asks for them:
+/// `prefix`, `prefix2`, `base-index` and `repeat-time` (`C-b None 0 500`).
+pub const KEYS_FORMAT: &str = "#{prefix} #{prefix2} #{base-index} #{repeat-time}";
 
 const WINDOW_FORMAT: &str =
     "#{window_id} #{window_index} #{window_active} #{window_layout} #{window_name}";
@@ -1069,6 +1078,13 @@ impl Controller {
     /// Ask for the server's sessions; [`Event::Sessions`] answers.
     pub fn list_sessions(&mut self) {
         self.command("list-sessions -F '#{session_name}'", Expect::Sessions);
+    }
+
+    /// Ask for the session's prefix keys, first window number and repeat
+    /// time ([`Event::Keys`]), for an application that does tmux's window
+    /// and pane keys itself: in control mode tmux never sees the prefix.
+    pub fn read_keys(&mut self) {
+        self.command(&format!("display -p {}", quote(KEYS_FORMAT)), Expect::Keys);
     }
 
     /// Attach this client to session `name` instead (exact name, never a
@@ -1382,6 +1398,15 @@ impl Controller {
             Expect::CaptureSaved(p) => {
                 if let Some(s) = self.snapshots.get_mut(&p) {
                     s.saved = if r.ok { r.lines } else { Vec::new() };
+                }
+            }
+            Expect::Keys => {
+                if r.ok
+                    && let Some(line) = r.lines.first()
+                {
+                    out.push(Event::Keys(sanitize::single_line(
+                        &String::from_utf8_lossy(line),
+                    )));
                 }
             }
             Expect::Sessions => {
@@ -2018,6 +2043,32 @@ mod tests {
             d.as_slice(),
             &b"$ vim\x1b[0m\x1b[?1049h\x1b[H\x1b[2Jvim\x1b[0m\x1b[1;10r\x1b[1;3H\x1b[?25l\x1b[?1h\x1b=\x1b[?1002h\x1b[?1006h"[..]
         );
+    }
+
+    #[test]
+    fn reads_the_key_settings() {
+        let mut c = Controller::new(80, 24, 0);
+        c.handle(note("%session-changed $1 main"));
+        c.take_output();
+        for _ in 0..6 {
+            c.handle(reply(&[]));
+        }
+        c.read_keys();
+        assert_eq!(
+            c.take_output(),
+            b"display -p '#{prefix} #{prefix2} #{base-index} #{repeat-time}'\n"
+        );
+        assert_eq!(
+            c.handle(reply(&["C-a None 1 500"])),
+            vec![Event::Keys("C-a None 1 500".into())]
+        );
+        // A failed query says nothing.
+        c.read_keys();
+        let mut failed = reply(&["bad"]);
+        if let Item::Reply(r) = &mut failed {
+            r.ok = false;
+        }
+        assert!(c.handle(failed).is_empty());
     }
 
     #[test]

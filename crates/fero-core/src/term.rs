@@ -26,6 +26,9 @@ use alacritty_terminal::vte::ansi::{Handler, NamedPrivateMode, Processor};
 
 use crate::sanitize;
 
+mod input;
+pub use input::{InputLine, InputMark};
+
 /// Re-export, so renderers use the same version as the core.
 pub use alacritty_terminal;
 
@@ -169,6 +172,8 @@ pub struct Terminal {
     view_cols: usize,
     /// How many columns the view is scrolled right (wrapping off only).
     hscroll: usize,
+    /// How many times output was fed in ([`Self::output_count`]).
+    fed: u64,
 }
 
 /// How wide a line can get with wrapping off: the rest is cut. Each line
@@ -303,6 +308,7 @@ impl Terminal {
             wrap_held: false,
             view_cols: size.cols,
             hscroll: 0,
+            fed: 0,
         }
     }
 
@@ -444,6 +450,7 @@ impl Terminal {
 
     /// Process output from the server.
     pub fn advance(&mut self, bytes: &[u8]) {
+        self.fed = self.fed.wrapping_add(1);
         let mut from = 0;
         for (i, b) in bytes.iter().enumerate() {
             let mouse_off = self.mouse_off.feed(*b);

@@ -108,6 +108,27 @@ pub fn decode_output(escaped: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether tmux `version` (as `display -p '#{version}'` gives it: `3.4`,
+/// `3.3a`, `next-3.5`, `openbsd-7.4`…) is `major.minor` or later. A
+/// version that cannot be read counts as too old; `master` as new.
+#[must_use]
+pub fn at_least(version: &str, major: u32, minor: u32) -> bool {
+    if version == "master" {
+        return true;
+    }
+    let v = version.rsplit('-').next().unwrap_or(version);
+    let mut parts = v.split('.');
+    let num = |p: Option<&str>| -> Option<u32> {
+        let d: String = p?.chars().take_while(char::is_ascii_digit).collect();
+        d.parse().ok()
+    };
+    match (num(parts.next()), num(parts.next())) {
+        (Some(a), Some(b)) => (a, b) >= (major, minor),
+        (Some(a), None) => a > major,
+        _ => false,
+    }
+}
+
 /// Quote one argument for a tmux command line.
 ///
 /// Single quotes, with `'` written as `'\''`, as in sh. tmux expands
@@ -708,6 +729,14 @@ pub enum Event {
     /// Other clients were detached from the session
     /// ([`Controller::detach_others`]): how many.
     DetachedOthers(usize),
+    /// The window [`Controller::new_window_for`] asked for exists; its
+    /// [`Event::WindowAdded`] comes too (before or after).
+    WindowCreated {
+        /// What the caller passed, to know where to put it.
+        token: u64,
+        /// The new window.
+        window: WindowId,
+    },
     /// Control mode ended (detached, session killed, server exited).
     Exit {
         /// tmux's reason, if it gave one.
@@ -741,6 +770,8 @@ enum Expect {
     OwnClient,
     /// `list-clients` of the session; this client's name.
     Clients(String),
+    /// `new-window -d -P -F '#{window_id}'` for [`Controller::new_window_for`].
+    NewWindow(u64),
 }
 
 const SERVER_FORMAT: &str = "#{version} #{socket_path}";
@@ -784,6 +815,9 @@ pub struct Controller {
     size: (u16, u16),
     /// The attached session's name.
     session: String,
+    /// Sizes given to single windows ([`Controller::resize_window`]),
+    /// sent again on every attach.
+    window_sizes: BTreeMap<WindowId, (u16, u16)>,
 }
 
 impl fmt::Debug for Controller {
@@ -815,6 +849,7 @@ impl Controller {
             history,
             size: (cols.max(2), rows.max(2)),
             session: String::new(),
+            window_sizes: BTreeMap::new(),
         }
     }
 
@@ -891,6 +926,37 @@ impl Controller {
     /// Open a new window (it becomes active).
     pub fn new_window(&mut self) {
         self.plain("new-window".into());
+    }
+
+    /// Open a new window in the background, starting in `dir` if given;
+    /// [`Event::WindowCreated`] answers with `token` and its id, so the
+    /// caller knows which of the windows that appear is the one it asked
+    /// for (another client may open windows meanwhile).
+    pub fn new_window_for(&mut self, token: u64, dir: Option<&str>) {
+        let mut line = String::from("new-window -d -P -F '#{window_id}'");
+        if let Some(d) = dir.filter(|d| !d.is_empty()) {
+            line.push_str(&format!(" -c {}", quote(d)));
+        }
+        self.command(&line, Expect::NewWindow(token));
+    }
+
+    /// Give `window` its own size, in this client, apart from the client
+    /// size (`refresh-client -C @w:WxH`, tmux 3.3 and later): each window
+    /// is then one native pane, sized as the UI lays it out. Remembered
+    /// and sent again after attaching to a session.
+    pub fn resize_window(&mut self, window: WindowId, cols: u16, rows: u16) {
+        let size = (cols.max(2), rows.max(2));
+        if self.window_sizes.insert(window, size) == Some(size) {
+            return;
+        }
+        if self.attached {
+            self.plain(format!("refresh-client -C {window}:{}x{}", size.0, size.1));
+        }
+    }
+
+    /// Swap two windows' places in the session's window list.
+    pub fn swap_windows(&mut self, a: WindowId, b: WindowId) {
+        self.plain(format!("swap-window -d -s {a} -t {b}"));
     }
 
     /// Split `pane`.
@@ -1002,6 +1068,10 @@ impl Controller {
                 if !self.attached {
                     self.attached = true;
                     self.plain(format!("refresh-client -C {}x{}", self.size.0, self.size.1));
+                    let sizes: Vec<_> = self.window_sizes.iter().map(|(w, s)| (*w, *s)).collect();
+                    for (w, (c, r)) in sizes {
+                        self.plain(format!("refresh-client -C {w}:{c}x{r}"));
+                    }
                     self.command(
                         &format!("display -p {}", quote(SERVER_FORMAT)),
                         Expect::Server,
@@ -1023,6 +1093,7 @@ impl Controller {
                 }
             }
             Notification::WindowClose(id) => {
+                self.window_sizes.remove(&id);
                 if let Some(w) = self.windows.remove(&id) {
                     for p in w.layout.map(|l| l.panes()).unwrap_or_default() {
                         self.live.remove(&p);
@@ -1257,6 +1328,19 @@ impl Controller {
                     self.command(&line, Expect::Clients(own));
                 }
             }
+            Expect::NewWindow(token) => {
+                let id = r
+                    .lines
+                    .first()
+                    .and_then(|l| WindowId::parse(String::from_utf8_lossy(l).trim()));
+                match id.filter(|_| r.ok) {
+                    Some(window) => out.push(Event::WindowCreated { token, window }),
+                    None => out.push(Event::CommandFailed {
+                        command: "new-window".into(),
+                        message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    }),
+                }
+            }
             Expect::Clients(own) => {
                 let mut n = 0;
                 for l in &r.lines {
@@ -1336,6 +1420,50 @@ fn build_snapshot(snap: &Snapshot, state: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reads_versions() {
+        for (v, ok) in [
+            ("3.4", true),
+            ("3.3", true),
+            ("3.3a", true),
+            ("next-3.5", true),
+            ("3.2a", false),
+            ("2.9", false),
+            ("4", true),
+            ("master", true),
+            ("", false),
+            ("garbage", false),
+        ] {
+            assert_eq!(at_least(v, 3, 3), ok, "{v}");
+        }
+    }
+
+    #[test]
+    fn window_sizes_and_new_windows() {
+        let mut c = Controller::new(80, 24, 10);
+        // Before attaching, sizes are only remembered.
+        c.resize_window(WindowId(2), 40, 10);
+        assert!(c.take_output().is_empty());
+        c.handle(Item::Notification(Notification::SessionChanged {
+            session: SessionId(1),
+            name: "s".into(),
+        }));
+        let out = String::from_utf8(c.take_output()).unwrap();
+        assert!(out.contains("refresh-client -C @2:40x10\n"), "{out}");
+        // The same size again sends nothing; a new one does.
+        c.resize_window(WindowId(2), 40, 10);
+        assert!(c.take_output().is_empty());
+        c.resize_window(WindowId(2), 41, 10);
+        assert_eq!(c.take_output(), b"refresh-client -C @2:41x10\n");
+        c.new_window_for(9, Some("/srv/my app"));
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id}' -c '/srv/my app'\n"
+        );
+        c.swap_windows(WindowId(1), WindowId(2));
+        assert_eq!(c.take_output(), b"swap-window -d -s @1 -t @2\n");
+    }
     use super::*;
 
     fn control(d: &mut Demux, s: &str) -> Vec<Item> {

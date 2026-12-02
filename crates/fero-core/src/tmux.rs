@@ -33,6 +33,12 @@ use std::fmt;
 
 use crate::sanitize;
 
+pub mod saved;
+
+/// The `refresh-client -B` subscription that follows the session's saved
+/// layout (the same name FeroSSH uses).
+const LAYOUT_SUBSCRIPTION: &str = "ferossh-layout";
+
 /// Start of control mode: DCS `ESC P 1000 p`.
 pub const START: &[u8] = b"\x1bP1000p";
 
@@ -348,6 +354,13 @@ pub enum Notification {
     ConfigError(String),
     /// tmux is ending control mode.
     Exit(Option<String>),
+    /// A `refresh-client -B` subscription's value changed.
+    SubscriptionChanged {
+        /// The subscription's name.
+        name: String,
+        /// Its new value (sanitised).
+        value: String,
+    },
     /// Any other notification, by name (`%sessions-changed`, …).
     Other(String),
 }
@@ -431,6 +444,14 @@ impl Notification {
             "%message" => Notification::Message(text(rest)),
             "%config-error" => Notification::ConfigError(text(rest)),
             "%exit" => Notification::Exit((!rest.is_empty()).then(|| text(rest))),
+            "%subscription-changed" => {
+                // name $session @window index %pane ... : value
+                let colon = after.windows(3).position(|w| w == b" : ")?;
+                Notification::SubscriptionChanged {
+                    name: first,
+                    value: text(&after[colon + 3..]),
+                }
+            }
             other => Notification::Other(text(other.as_bytes())),
         })
     }
@@ -743,6 +764,16 @@ pub enum Event {
         /// The new window.
         window: WindowId,
     },
+    /// A session option FeroShell and FeroSSH keep their layout in
+    /// ([`saved::OPTION`], [`saved::MODE_OPTION`]): read on attaching,
+    /// before the session's windows are listed, and again whenever another
+    /// client writes the layout. `None` when unset.
+    SessionOption {
+        /// The option (`@ferossh-layout`).
+        name: String,
+        /// Its value (sanitised).
+        value: Option<String>,
+    },
     /// Control mode ended (detached, session killed, server exited).
     Exit {
         /// tmux's reason, if it gave one.
@@ -778,6 +809,11 @@ enum Expect {
     Clients(String),
     /// `new-window -d -P -F '#{window_id}'` for [`Controller::new_window_for`].
     NewWindow(u64),
+    /// `show-options -v -q` of this session option.
+    SessionOption(String),
+    /// Nothing to do with the reply, not even an error (for commands
+    /// older tmux may not know).
+    Quiet,
 }
 
 const SERVER_FORMAT: &str = "#{version} #{socket_path}";
@@ -989,6 +1025,12 @@ impl Controller {
         self.plain(format!("kill-pane -t {pane}"));
     }
 
+    /// Set a user option (`@name`) of the session, quietly. Used for the
+    /// layout FeroShell and FeroSSH share ([`saved`]).
+    pub fn set_option(&mut self, name: &str, value: &str) {
+        self.plain(format!("set-option -q {name} {}", quote(value)));
+    }
+
     /// Close `window` and all its panes.
     pub fn kill_window(&mut self, window: WindowId) {
         self.plain(format!("kill-window -t {window}"));
@@ -1082,8 +1124,23 @@ impl Controller {
                         &format!("display -p {}", quote(SERVER_FORMAT)),
                         Expect::Server,
                     );
+                    // Follow the layout other clients write (tmux 3.2 and
+                    // later; it follows a session switch by itself).
+                    let follow = format!("{LAYOUT_SUBSCRIPTION}::#{{{}}}", saved::OPTION);
+                    self.command(
+                        &format!("refresh-client -B {}", quote(&follow)),
+                        Expect::Quiet,
+                    );
                 }
                 out.push(Event::Attached { session: name });
+                // Before the windows, so the saved layout is known when
+                // they come.
+                for option in [saved::MODE_OPTION, saved::OPTION] {
+                    self.command(
+                        &format!("show-options -v -q {option}"),
+                        Expect::SessionOption(option.to_owned()),
+                    );
+                }
                 self.command(
                     &format!("list-windows -F {}", quote(WINDOW_FORMAT)),
                     Expect::Windows,
@@ -1132,6 +1189,12 @@ impl Controller {
                 out.push(Event::Message(m));
             }
             Notification::Exit(reason) => out.push(Event::Exit { reason }),
+            Notification::SubscriptionChanged { name, value } if name == LAYOUT_SUBSCRIPTION => {
+                out.push(Event::SessionOption {
+                    name: saved::OPTION.to_owned(),
+                    value: (!value.is_empty()).then_some(value),
+                });
+            }
             _ => {}
         }
     }
@@ -1275,6 +1338,16 @@ impl Controller {
                         socket: sanitize::single_line(socket),
                     });
                 }
+            }
+            Expect::Quiet => {}
+            Expect::SessionOption(name) => {
+                let value = r
+                    .lines
+                    .first()
+                    .filter(|_| r.ok)
+                    .map(|l| text(l))
+                    .filter(|v| !v.is_empty());
+                out.push(Event::SessionOption { name, value });
             }
             Expect::Windows => {
                 for line in &r.lines {
@@ -1693,13 +1766,39 @@ mod tests {
         let lines: Vec<&str> = cmds.lines().collect();
         assert_eq!(lines[0], "refresh-client -C 100x30");
         assert!(lines[1].starts_with("display -p '#{version}"), "{cmds}");
-        assert!(lines[2].starts_with("list-windows -F '"), "{cmds}");
+        assert_eq!(
+            lines[2],
+            "refresh-client -B 'ferossh-layout::#{@ferossh-layout}'"
+        );
+        assert_eq!(lines[3], "show-options -v -q @ferossh-mode");
+        assert_eq!(lines[4], "show-options -v -q @ferossh-layout");
+        assert!(lines[5].starts_with("list-windows -F '"), "{cmds}");
         assert!(c.handle(reply(&[])).is_empty());
         assert_eq!(
             c.handle(reply(&["3.4 /tmp/tmux-1000/default"])),
             vec![Event::Server {
                 version: "3.4".into(),
                 socket: "/tmp/tmux-1000/default".into()
+            }]
+        );
+        // An older tmux without -B: no error.
+        let mut failed = reply(&["unknown flag -B"]);
+        if let Item::Reply(r) = &mut failed {
+            r.ok = false;
+        }
+        assert!(c.handle(failed).is_empty());
+        assert_eq!(
+            c.handle(reply(&["ferossh"])),
+            vec![Event::SessionOption {
+                name: "@ferossh-mode".into(),
+                value: Some("ferossh".into())
+            }]
+        );
+        assert_eq!(
+            c.handle(reply(&[])),
+            vec![Event::SessionOption {
+                name: "@ferossh-layout".into(),
+                value: None
             }]
         );
         let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 bash"]));
@@ -1825,6 +1924,38 @@ mod tests {
     }
 
     #[test]
+    fn follows_the_saved_layout_and_sets_options() {
+        let mut c = Controller::new(80, 24, 0);
+        let text = "ferossh1 active=0 tab=r500(@1,@2)/@2";
+        assert_eq!(
+            c.handle(note(&format!(
+                "%subscription-changed ferossh-layout $0 - - - : {text}"
+            ))),
+            vec![Event::SessionOption {
+                name: "@ferossh-layout".into(),
+                value: Some(text.into())
+            }]
+        );
+        assert_eq!(
+            c.handle(note("%subscription-changed ferossh-layout $0 - - - : ")),
+            vec![Event::SessionOption {
+                name: "@ferossh-layout".into(),
+                value: None
+            }]
+        );
+        // Another subscription is not ours.
+        assert!(
+            c.handle(note("%subscription-changed other $0 - - - : x"))
+                .is_empty()
+        );
+        c.set_option(saved::OPTION, text);
+        assert_eq!(
+            c.take_output(),
+            format!("set-option -q @ferossh-layout '{text}'\n").into_bytes()
+        );
+    }
+
+    #[test]
     fn snapshot_of_alternate_screen_and_modes() {
         let snap = Snapshot {
             screen: vec![b"vim".to_vec()],
@@ -1842,8 +1973,9 @@ mod tests {
         let mut c = Controller::new(80, 24, 0);
         c.handle(note("%session-changed $1 it's"));
         c.take_output();
-        // refresh-client, display (server), list-windows.
-        for _ in 0..3 {
+        // refresh-client -C, display (server), refresh-client -B, two
+        // show-options, list-windows.
+        for _ in 0..6 {
             c.handle(reply(&[]));
         }
         c.list_sessions();

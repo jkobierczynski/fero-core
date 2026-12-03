@@ -679,6 +679,9 @@ pub struct Window {
     pub named: bool,
     /// The coding agent the window was started for ([`AGENT_OPTION`]).
     pub agent: Option<String>,
+    /// The git worktree the agent works in, as [`WORKTREE_OPTION`] holds
+    /// it (`<branch> <folder>`, read only by the UI); `None` without one.
+    pub worktree: Option<String>,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane, once known.
@@ -880,6 +883,8 @@ struct AgentStart {
     token: u64,
     command: String,
     fallback: Option<String>,
+    /// [`WORKTREE_OPTION`]'s value for its window.
+    worktree: Option<String>,
 }
 
 /// Stop sharing, as its replies come in.
@@ -900,7 +905,7 @@ const SERVER_FORMAT: &str = "#{version} #{socket_path}";
 pub const KEYS_FORMAT: &str = "#{prefix} #{prefix2} #{base-index} #{repeat-time}";
 
 const WINDOW_FORMAT: &str = "#{window_id} #{window_index} #{window_active} #{window_layout} \
-     #{automatic-rename} #{@ferossh-agent} #{window_name}";
+     #{automatic-rename} #{@ferossh-agent} #{@ferossh-worktree}\t#{window_name}";
 
 /// Whether a window's name is tmux's automatic one, and the name.
 const NAME_FORMAT: &str = "#{automatic-rename} #{window_name}";
@@ -909,6 +914,11 @@ const NAME_FORMAT: &str = "#{automatic-rename} #{window_name}";
 /// agent's name ([`agent_name`]). FeroSSH's name for it, so either
 /// recognises the other's agents, after a reconnect or from another PC.
 pub const AGENT_OPTION: &str = "@ferossh-agent";
+
+/// The window option that holds the git worktree an agent works in
+/// (FeroSSH's: `<branch> <folder>`), so it is known on any later attach,
+/// from any PC.
+pub const WORKTREE_OPTION: &str = "@ferossh-worktree";
 
 /// The short name a coding agent's window is known by: the program of its
 /// command line (`claude` for `claude --resume`, `aider` for
@@ -983,6 +993,8 @@ pub struct Controller {
     /// Agents' windows [`Controller::start_agent`] marked, for their
     /// window list line asked before the mark was set.
     agent_marks: BTreeMap<WindowId, String>,
+    /// [`WORKTREE_OPTION`]s set here, as `agent_marks`.
+    worktree_marks: BTreeMap<WindowId, String>,
     /// tmux's version and socket path, once known ([`Event::Server`]).
     server: Option<(String, String)>,
     /// Stop sharing under way.
@@ -1020,6 +1032,7 @@ impl Controller {
             session: String::new(),
             window_sizes: BTreeMap::new(),
             agent_marks: BTreeMap::new(),
+            worktree_marks: BTreeMap::new(),
             server: None,
             unsharing: None,
         }
@@ -1252,6 +1265,7 @@ impl Controller {
             token,
             command: command.to_owned(),
             fallback: fallback.map(str::to_owned),
+            worktree: None,
         };
         match pane {
             Some(p) => self.command(
@@ -1260,6 +1274,33 @@ impl Controller {
             ),
             None => self.agent_window(start, None),
         }
+    }
+
+    /// [`Controller::start_agent`] in the git worktree in `dir` (a folder
+    /// on the server), its window also marked with [`WORKTREE_OPTION`]
+    /// set to `worktree` (no control characters).
+    pub fn start_agent_in_worktree(
+        &mut self,
+        token: u64,
+        dir: &str,
+        worktree: &str,
+        command: &str,
+    ) {
+        let command = command.trim();
+        if command.is_empty()
+            || command.chars().any(char::is_control)
+            || dir.is_empty()
+            || worktree.chars().any(char::is_control)
+        {
+            return;
+        }
+        let start = AgentStart {
+            token,
+            command: command.to_owned(),
+            fallback: None,
+            worktree: Some(worktree.to_owned()),
+        };
+        self.agent_window(start, Some(dir.to_owned()));
     }
 
     fn agent_window(&mut self, start: AgentStart, dir: Option<String>) {
@@ -1482,6 +1523,7 @@ impl Controller {
             Notification::WindowClose(id) => {
                 self.window_sizes.remove(&id);
                 self.agent_marks.remove(&id);
+                self.worktree_marks.remove(&id);
                 if let Some(w) = self.windows.remove(&id) {
                     for p in w.layout.map(|l| l.panes()).unwrap_or_default() {
                         self.live.remove(&p);
@@ -1627,13 +1669,21 @@ impl Controller {
             .filter(|a| !a.is_empty())
             .map(agent_name)
             .or_else(|| self.agent_marks.get(&id).cloned());
-        let name = sanitize::single_line(it.next().unwrap_or(""));
+        // The worktree (which may hold spaces), a tab, the name.
+        let rest = it.next().unwrap_or("");
+        let (worktree, name) = rest.split_once('\t').unwrap_or(("", rest));
+        let worktree = Some(worktree)
+            .filter(|w| !w.is_empty() && !w.chars().any(char::is_control))
+            .map(str::to_owned)
+            .or_else(|| self.worktree_marks.get(&id).cloned());
+        let name = sanitize::single_line(name);
         Some((
             Window {
                 id,
                 index,
                 named: !auto && !name.is_empty(),
                 agent,
+                worktree,
                 name,
                 layout: None,
                 active_pane: None,
@@ -1809,6 +1859,16 @@ impl Controller {
                     "set-option -w -t {window} {AGENT_OPTION} {}",
                     quote(&name)
                 ));
+                if let Some(wt) = &start.worktree {
+                    self.plain(format!(
+                        "set-option -w -t {window} {WORKTREE_OPTION} {}",
+                        quote(wt)
+                    ));
+                    self.worktree_marks.insert(window, wt.clone());
+                    if let Some(w) = self.windows.get_mut(&window) {
+                        w.worktree = Some(wt.clone());
+                    }
+                }
                 let mut keys = start.command.clone().into_bytes();
                 keys.push(b'\r');
                 self.send_keys(pane, &keys);
@@ -2506,6 +2566,58 @@ mod tests {
         // Nothing for an empty command or one with control characters.
         c.start_agent(10, None, None, "  ");
         c.start_agent(10, None, None, "a\nb");
+        assert!(c.take_output().is_empty());
+    }
+
+    #[test]
+    fn an_agent_in_a_worktree_has_its_window_marked_with_it() {
+        let mut c = attached_to("3.4", "/tmp/tmux-1000/default");
+        c.start_agent_in_worktree(4, "/srv/app-claude", "claude /srv/app-claude", "claude");
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id} #{pane_id}' -n 'claude' -c '/srv/app-claude'\n"
+        );
+        let ev = c.handle(reply(&["@6 %11"]));
+        assert_eq!(
+            ev,
+            vec![Event::WindowCreated {
+                token: 4,
+                window: WindowId(6)
+            }]
+        );
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        assert!(
+            cmds.contains("set-option -w -t @6 @ferossh-worktree 'claude /srv/app-claude'\n"),
+            "{cmds}"
+        );
+        // Its line, asked before the mark, still knows it.
+        while !c.expect.is_empty() {
+            c.handle(reply(&[]));
+        }
+        c.handle(note("%window-add @6"));
+        c.take_output();
+        let ev = c.handle(reply(&["@6 3 0 b25e,80x24,0,0,11 1  \tclaude"]));
+        assert!(
+            matches!(&ev[0], Event::WindowAdded(w)
+                if w.worktree.as_deref() == Some("claude /srv/app-claude") && w.name == "claude"),
+            "{ev:?}"
+        );
+        // Read back from tmux, spaces and all; the name after the tab.
+        c.handle(note("%window-add @7"));
+        c.take_output();
+        let ev = c.handle(reply(&[
+            "@7 4 0 b25e,80x24,0,0,12 1 codex codex-2 /srv/my app-codex-2\tmy name",
+        ]));
+        assert!(
+            matches!(&ev[0], Event::WindowAdded(w)
+                if w.worktree.as_deref() == Some("codex-2 /srv/my app-codex-2")
+                    && w.agent.as_deref() == Some("codex")
+                    && w.name == "my name"),
+            "{ev:?}"
+        );
+        // Nothing for a folder or worktree that could not go on one line.
+        c.start_agent_in_worktree(5, "", "x /y", "claude");
+        c.start_agent_in_worktree(5, "/y", "x\n/y", "claude");
         assert!(c.take_output().is_empty());
     }
 

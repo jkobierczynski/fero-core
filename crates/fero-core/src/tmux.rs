@@ -673,6 +673,10 @@ pub struct Window {
     pub index: u32,
     /// Name (sanitised).
     pub name: String,
+    /// The name was given (`rename-window`, here or by another client),
+    /// not tmux's automatic one after the program running
+    /// (`automatic-rename`).
+    pub named: bool,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane, once known.
@@ -699,12 +703,15 @@ pub enum Event {
     },
     /// A window appeared. Its layout follows as [`Event::Layout`].
     WindowAdded(Window),
-    /// A window was renamed.
+    /// A window was renamed. Comes again once tmux has said whether the
+    /// name was given or is its automatic one.
     WindowRenamed {
         /// The window.
         window: WindowId,
         /// New name.
         name: String,
+        /// The name was given ([`Window::named`]).
+        named: bool,
     },
     /// A window closed (with all its panes).
     WindowClosed(WindowId),
@@ -805,6 +812,8 @@ enum Expect {
     Server,
     /// `display -t @w` with [`WINDOW_FORMAT`], for a window added later.
     Window,
+    /// `display -t @w` with [`NAME_FORMAT`], for a renamed window.
+    WindowName(WindowId),
     /// Snapshot part 1: the history, wrapped lines joined.
     CaptureHistory(PaneId),
     /// Snapshot part 2: the screen, wrapped lines joined.
@@ -865,8 +874,11 @@ const SERVER_FORMAT: &str = "#{version} #{socket_path}";
 /// `prefix`, `prefix2`, `base-index` and `repeat-time` (`C-b None 0 500`).
 pub const KEYS_FORMAT: &str = "#{prefix} #{prefix2} #{base-index} #{repeat-time}";
 
-const WINDOW_FORMAT: &str =
-    "#{window_id} #{window_index} #{window_active} #{window_layout} #{window_name}";
+const WINDOW_FORMAT: &str = "#{window_id} #{window_index} #{window_active} #{window_layout} \
+     #{automatic-rename} #{window_name}";
+
+/// Whether a window's name is tmux's automatic one, and the name.
+const NAME_FORMAT: &str = "#{automatic-rename} #{window_name}";
 
 const PANE_FORMAT: &str = "#{cursor_x} #{cursor_y} #{alternate_on} #{cursor_flag} \
      #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{mouse_standard_flag} \
@@ -1226,9 +1238,15 @@ impl Controller {
         self.plain(format!("kill-window -t {window}"));
     }
 
-    /// Rename `window`.
+    /// Rename `window`; an empty name gives it back to tmux, which names
+    /// it after its program again (`automatic-rename`).
     pub fn rename_window(&mut self, window: WindowId, name: &str) {
-        self.plain(format!("rename-window -t {window} {}", quote(name)));
+        let name = sanitize::single_line(name);
+        if name.trim().is_empty() {
+            self.plain(format!("set-option -w -t {window} automatic-rename on"));
+        } else {
+            self.plain(format!("rename-window -t {window} {}", quote(&name)));
+        }
     }
 
     /// Resize `pane` to `cols` × `rows` (neighbours give or take).
@@ -1371,7 +1389,17 @@ impl Controller {
             Notification::WindowRenamed { window, name } => {
                 if let Some(w) = self.windows.get_mut(&window) {
                     w.name.clone_from(&name);
-                    out.push(Event::WindowRenamed { window, name });
+                    let named = w.named;
+                    out.push(Event::WindowRenamed {
+                        window,
+                        name,
+                        named,
+                    });
+                    // Given or automatic: tmux does not say which.
+                    self.command(
+                        &format!("display -p -t {window} {}", quote(NAME_FORMAT)),
+                        Expect::WindowName(window),
+                    );
                 }
             }
             Notification::LayoutChange { window, layout } => {
@@ -1485,16 +1513,18 @@ impl Controller {
 
     fn window_line(&mut self, line: &[u8]) -> Option<(Window, Layout, bool)> {
         let s = String::from_utf8_lossy(line);
-        let mut it = s.splitn(5, ' ');
+        let mut it = s.splitn(6, ' ');
         let id = WindowId::parse(it.next()?)?;
         let index = it.next()?.parse().ok()?;
         let active = it.next()? == "1";
         let layout = Layout::parse(it.next()?)?;
+        let auto = it.next().unwrap_or("1") == "1";
         let name = sanitize::single_line(it.next().unwrap_or(""));
         Some((
             Window {
                 id,
                 index,
+                named: !auto && !name.is_empty(),
                 name,
                 layout: None,
                 active_pane: None,
@@ -1637,6 +1667,23 @@ impl Controller {
             Expect::Window => {
                 if let Some(line) = r.lines.first() {
                     self.add_window(line, false, out);
+                }
+            }
+            Expect::WindowName(id) => {
+                let line = r.lines.first().filter(|_| r.ok).map(|l| text(l));
+                if let (Some(line), Some(w)) = (line, self.windows.get_mut(&id)) {
+                    let (auto, name) = line.split_once(' ').unwrap_or((&line, ""));
+                    let name = sanitize::single_line(name);
+                    let named = auto == "0" && !name.is_empty();
+                    if named != w.named || name != w.name {
+                        w.named = named;
+                        w.name.clone_from(&name);
+                        out.push(Event::WindowRenamed {
+                            window: id,
+                            name,
+                            named,
+                        });
+                    }
                 }
             }
             Expect::CaptureHistory(p) => {
@@ -2237,6 +2284,56 @@ mod tests {
     }
 
     #[test]
+    fn a_window_knows_whether_its_name_was_given() {
+        let mut c = attached_to("3.4", "/tmp/tmux-1000/default");
+        c.handle(note("%window-add @1"));
+        c.take_output();
+        let ev = c.handle(reply(&["@1 1 0 b25e,80x24,0,0,2 1 bash"]));
+        assert!(matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && !w.named));
+        while !c.expect.is_empty() {
+            c.handle(reply(&[]));
+        }
+        c.take_output();
+        let renamed = |name: &str, named| Event::WindowRenamed {
+            window: WindowId(1),
+            name: name.into(),
+            named,
+        };
+        // Renamed: shown at once, then tmux is asked whether it was given.
+        assert_eq!(
+            c.handle(note("%window-renamed @1 my db")),
+            vec![renamed("my db", false)]
+        );
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "display -p -t @1 '#{automatic-rename} #{window_name}'\n"
+        );
+        assert_eq!(c.handle(reply(&["0 my db"])), vec![renamed("my db", true)]);
+        assert!(c.windows()[&WindowId(1)].named);
+        // tmux names it after its program again.
+        c.handle(note("%window-renamed @1 vim"));
+        assert_eq!(c.handle(reply(&["1 vim"])), vec![renamed("vim", false)]);
+        // An answer that changes nothing says nothing; an empty given
+        // name is no name.
+        c.handle(note("%window-renamed @1 vim"));
+        assert!(c.handle(reply(&["1 vim"])).is_empty());
+        c.handle(note("%window-renamed @1 "));
+        assert!(c.handle(reply(&["0 "])).is_empty());
+        assert!(!c.windows()[&WindowId(1)].named);
+        // A window tmux has never shown here is not asked about.
+        assert!(c.handle(note("%window-renamed @7 x")).is_empty());
+        c.take_output();
+        assert!(c.take_output().is_empty());
+        // Renaming from here; an empty name gives it back to tmux.
+        c.rename_window(WindowId(1), "it's db");
+        c.rename_window(WindowId(1), " ");
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "rename-window -t @1 'it'\\''s db'\nset-option -w -t @1 automatic-rename on\n"
+        );
+    }
+
+    #[test]
     fn controller_attaches_snapshots_and_tracks_windows() {
         let mut c = Controller::new(80, 24, 100);
         // Nothing is sent before tmux has attached.
@@ -2290,8 +2387,10 @@ mod tests {
                 value: None
             }]
         );
-        let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 bash"]));
-        assert!(matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && w.index == 0));
+        let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 1 bash"]));
+        assert!(
+            matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && w.index == 0 && !w.named)
+        );
         assert!(matches!(
             &ev[1],
             Event::Layout {
@@ -2363,7 +2462,7 @@ mod tests {
                 .unwrap()
                 .starts_with("display -p -t @1 ")
         );
-        let ev = c.handle(reply(&["@1 1 1 b25e,80x24,0,0,2 w2"]));
+        let ev = c.handle(reply(&["@1 1 1 b25e,80x24,0,0,2 0 w2"]));
         assert!(ev.contains(&Event::PaneOutput {
             pane: PaneId(2),
             data: b"prompt".to_vec()

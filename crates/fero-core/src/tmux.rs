@@ -905,7 +905,7 @@ const SERVER_FORMAT: &str = "#{version} #{socket_path}";
 pub const KEYS_FORMAT: &str = "#{prefix} #{prefix2} #{base-index} #{repeat-time}";
 
 const WINDOW_FORMAT: &str = "#{window_id} #{window_index} #{window_active} #{window_layout} \
-     #{automatic-rename} #{@ferossh-agent} #{@ferossh-worktree}\t#{window_name}";
+     #{automatic-rename} #{@ferossh-agent} #{q:@ferossh-worktree} #{window_name}";
 
 /// Whether a window's name is tmux's automatic one, and the name.
 const NAME_FORMAT: &str = "#{automatic-rename} #{window_name}";
@@ -914,6 +914,26 @@ const NAME_FORMAT: &str = "#{automatic-rename} #{window_name}";
 /// agent's name ([`agent_name`]). FeroSSH's name for it, so either
 /// recognises the other's agents, after a reconnect or from another PC.
 pub const AGENT_OPTION: &str = "@ferossh-agent";
+
+/// The first word of `text` as tmux's `q:` writes it (a backslash before
+/// each space and other character a shell reads), unescaped, and what
+/// follows the space after it.
+fn unescape_word(text: &str) -> (String, &str) {
+    let mut word = String::new();
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some((_, next)) = chars.next() {
+                    word.push(next);
+                }
+            }
+            ' ' => return (word, &text[i + 1..]),
+            c => word.push(c),
+        }
+    }
+    (word, "")
+}
 
 /// The window option that holds the git worktree an agent works in
 /// (FeroSSH's: `<branch> <folder>`), so it is known on any later attach,
@@ -1669,12 +1689,11 @@ impl Controller {
             .filter(|a| !a.is_empty())
             .map(agent_name)
             .or_else(|| self.agent_marks.get(&id).cloned());
-        // The worktree (which may hold spaces), a tab, the name.
-        let rest = it.next().unwrap_or("");
-        let (worktree, name) = rest.split_once('\t').unwrap_or(("", rest));
+        // The worktree, its spaces and such escaped by tmux (`q:`), then
+        // the name.
+        let (worktree, name) = unescape_word(it.next().unwrap_or(""));
         let worktree = Some(worktree)
             .filter(|w| !w.is_empty() && !w.chars().any(char::is_control))
-            .map(str::to_owned)
             .or_else(|| self.worktree_marks.get(&id).cloned());
         let name = sanitize::single_line(name);
         Some((
@@ -2537,7 +2556,7 @@ mod tests {
             lines[2],
             "send-keys -t %9 -H 63 6c 61 75 64 65 20 2d 2d 72 65 73 75 6d 65 0d"
         );
-        let ev = c.handle(reply(&["@4 1 0 b25e,80x24,0,0,9 1  claude"]));
+        let ev = c.handle(reply(&["@4 1 0 b25e,80x24,0,0,9 1   claude"]));
         assert!(
             matches!(&ev[0], Event::WindowAdded(w) if w.agent.as_deref() == Some("claude")),
             "{ev:?}"
@@ -2548,7 +2567,7 @@ mod tests {
         }
         c.handle(note("%window-add @5"));
         c.take_output();
-        let ev = c.handle(reply(&["@5 2 0 b25e,80x24,0,0,10 1 codex codex"]));
+        let ev = c.handle(reply(&["@5 2 0 b25e,80x24,0,0,10 1 codex  codex"]));
         assert!(
             matches!(&ev[0], Event::WindowAdded(w) if w.agent.as_deref() == Some("codex") && w.name == "codex")
         );
@@ -2596,7 +2615,7 @@ mod tests {
         }
         c.handle(note("%window-add @6"));
         c.take_output();
-        let ev = c.handle(reply(&["@6 3 0 b25e,80x24,0,0,11 1  \tclaude"]));
+        let ev = c.handle(reply(&["@6 3 0 b25e,80x24,0,0,11 1   claude"]));
         assert!(
             matches!(&ev[0], Event::WindowAdded(w)
                 if w.worktree.as_deref() == Some("claude /srv/app-claude") && w.name == "claude"),
@@ -2606,11 +2625,11 @@ mod tests {
         c.handle(note("%window-add @7"));
         c.take_output();
         let ev = c.handle(reply(&[
-            "@7 4 0 b25e,80x24,0,0,12 1 codex codex-2 /srv/my app-codex-2\tmy name",
+            "@7 4 0 b25e,80x24,0,0,12 1 codex codex-2\\ /srv/my\\ app\\'s\\ codex-2 my name",
         ]));
         assert!(
             matches!(&ev[0], Event::WindowAdded(w)
-                if w.worktree.as_deref() == Some("codex-2 /srv/my app-codex-2")
+                if w.worktree.as_deref() == Some("codex-2 /srv/my app's codex-2")
                     && w.agent.as_deref() == Some("codex")
                     && w.name == "my name"),
             "{ev:?}"
@@ -2626,7 +2645,7 @@ mod tests {
         let mut c = attached_to("3.4", "/tmp/tmux-1000/default");
         c.handle(note("%window-add @1"));
         c.take_output();
-        let ev = c.handle(reply(&["@1 1 0 b25e,80x24,0,0,2 1  bash"]));
+        let ev = c.handle(reply(&["@1 1 0 b25e,80x24,0,0,2 1   bash"]));
         assert!(matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && !w.named));
         while !c.expect.is_empty() {
             c.handle(reply(&[]));
@@ -2725,7 +2744,7 @@ mod tests {
                 value: None
             }]
         );
-        let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 1  bash"]));
+        let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 1   bash"]));
         assert!(
             matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && w.index == 0 && !w.named)
         );
@@ -2800,7 +2819,7 @@ mod tests {
                 .unwrap()
                 .starts_with("display -p -t @1 ")
         );
-        let ev = c.handle(reply(&["@1 1 1 b25e,80x24,0,0,2 0  w2"]));
+        let ev = c.handle(reply(&["@1 1 1 b25e,80x24,0,0,2 0   w2"]));
         assert!(ev.contains(&Event::PaneOutput {
             pane: PaneId(2),
             data: b"prompt".to_vec()

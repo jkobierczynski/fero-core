@@ -22,7 +22,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Handler, NamedPrivateMode, Processor};
+use alacritty_terminal::vte::ansi::{Handler, KeyboardModes, NamedPrivateMode, Processor};
 
 use crate::sanitize;
 
@@ -42,6 +42,11 @@ pub struct TerminalSettings {
     pub allow_clipboard_write: bool,
     /// Report title changes from the server (sanitised). On by default.
     pub allow_title_change: bool,
+    /// Programs may turn on the kitty keyboard protocol (`CSI > flags u`).
+    /// Off by default. Only its first level, "disambiguate escape codes",
+    /// is reported back as on; the UI encodes the keys
+    /// ([`TermMode::DISAMBIGUATE_ESC_CODES`]).
+    pub kitty_keyboard: bool,
 }
 
 impl Default for TerminalSettings {
@@ -50,6 +55,7 @@ impl Default for TerminalSettings {
             scrollback_lines: 10_000,
             allow_clipboard_write: false,
             allow_title_change: true,
+            kitty_keyboard: false,
         }
     }
 }
@@ -73,6 +79,13 @@ impl TerminalSettings {
     #[must_use]
     pub fn with_title_change(mut self, allow: bool) -> Self {
         self.allow_title_change = allow;
+        self
+    }
+
+    /// Let programs turn on the kitty keyboard protocol.
+    #[must_use]
+    pub fn with_kitty_keyboard(mut self, on: bool) -> Self {
+        self.kitty_keyboard = on;
         self
     }
 }
@@ -112,7 +125,7 @@ impl EventListener for Listener {
             return;
         };
         match event {
-            Event::PtyWrite(s) => p.responses.extend_from_slice(s.as_bytes()),
+            Event::PtyWrite(s) => p.responses.extend_from_slice(keyboard_report(s).as_bytes()),
             Event::Title(t) if self.settings.allow_title_change => {
                 p.events
                     .push(TerminalEvent::Title(sanitize::single_line(&t)));
@@ -174,6 +187,11 @@ pub struct Terminal {
     hscroll: usize,
     /// How many times output was fed in ([`Self::output_count`]).
     fed: u64,
+    /// The settings the emulator was made with; `kitty_keyboard` changes.
+    settings: TerminalSettings,
+    /// Keeps the kitty keyboard mode stacks clear of the depth where
+    /// `alacritty_terminal` panics.
+    pushes: PushGuard,
 }
 
 /// How wide a line can get with wrapping off: the rest is cut. Each line
@@ -283,18 +301,10 @@ impl Terminal {
     #[must_use]
     pub fn new(cols: u16, rows: u16, settings: TerminalSettings) -> Self {
         let pending = Arc::new(Mutex::new(Pending::default()));
-        let config = Config {
-            scrolling_history: settings.scrollback_lines,
-            osc52: if settings.allow_clipboard_write {
-                Osc52::OnlyCopy
-            } else {
-                Osc52::Disabled
-            },
-            ..Config::default()
-        };
+        let config = config(&settings);
         let listener = Listener {
             pending: pending.clone(),
-            settings,
+            settings: settings.clone(),
         };
         let size = size(cols, rows);
         let term = Term::new(config, &size, listener);
@@ -309,6 +319,53 @@ impl Terminal {
             view_cols: size.cols,
             hscroll: 0,
             fed: 0,
+            settings,
+            pushes: PushGuard::default(),
+        }
+    }
+
+    /// Whether programs may turn on the kitty keyboard protocol.
+    #[must_use]
+    pub fn kitty_keyboard(&self) -> bool {
+        self.settings.kitty_keyboard
+    }
+
+    /// Lets programs turn on the kitty keyboard protocol, or not. Turning
+    /// it off ends it for a program that had it on.
+    pub fn set_kitty_keyboard(&mut self, on: bool) {
+        if on == self.settings.kitty_keyboard {
+            return;
+        }
+        self.settings.kitty_keyboard = on;
+        self.set_config();
+        self.pushes.depth = 0;
+    }
+
+    /// Gives the emulator `self.settings` again, without the title event
+    /// that brings.
+    fn set_config(&mut self) {
+        let queued = self.pending.lock().map(|p| p.events.len()).unwrap_or(0);
+        self.term.set_options(config(&self.settings));
+        if let Ok(mut p) = self.pending.lock() {
+            p.events.truncate(queued);
+        }
+    }
+
+    /// Empties both kitty keyboard mode stacks (the main and the
+    /// alternate screen's), then puts the mode in force back as the only
+    /// entry, so a program that pops it after gets the keys it expects.
+    /// Only output that pushed thousands of modes without popping them
+    /// gets here.
+    fn shorten_keyboard_stacks(&mut self) {
+        let top = keyboard_modes(*self.term.mode());
+        for on in [false, true] {
+            self.settings.kitty_keyboard = on;
+            self.set_config();
+        }
+        self.pushes.depth = 0;
+        if !top.is_empty() {
+            self.term.push_keyboard_mode(top);
+            self.pushes.depth = 1;
         }
     }
 
@@ -451,6 +508,33 @@ impl Terminal {
     /// Process output from the server.
     pub fn advance(&mut self, bytes: &[u8]) {
         self.fed = self.fed.wrapping_add(1);
+        if !self.settings.kitty_keyboard {
+            self.feed(bytes);
+            return;
+        }
+        // Near the limit, each push onto the kitty keyboard stack is fed
+        // on its own, see [`PushGuard`].
+        let mut from = 0;
+        for at in self.pushes.scan(bytes) {
+            if let Some(piece) = bytes.get(from..at) {
+                self.feed(piece);
+            }
+            from = at;
+            if self.pushes.depth >= PushGuard::LIMIT {
+                self.shorten_keyboard_stacks();
+            }
+            self.pushes.depth += 1;
+        }
+        if let Some(rest) = bytes.get(from..) {
+            self.feed(rest);
+        }
+    }
+
+    /// Hands output to the emulator.
+    fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let mut from = 0;
         for (i, b) in bytes.iter().enumerate() {
             let mouse_off = self.mouse_off.feed(*b);
@@ -648,6 +732,147 @@ fn is_blank(cell: &alacritty_terminal::term::cell::Cell) -> bool {
         && !cell
             .flags
             .intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+}
+
+/// The emulator's options from `settings`.
+fn config(settings: &TerminalSettings) -> Config {
+    Config {
+        scrolling_history: settings.scrollback_lines,
+        osc52: if settings.allow_clipboard_write {
+            Osc52::OnlyCopy
+        } else {
+            Osc52::Disabled
+        },
+        // Programs may turn it on (`CSI > flags u`) when this is set.
+        kitty_keyboard: settings.kitty_keyboard,
+        ..Config::default()
+    }
+}
+
+/// The kitty keyboard modes in force in `mode`.
+fn keyboard_modes(mode: TermMode) -> KeyboardModes {
+    let mut out = KeyboardModes::NO_MODE;
+    for (term, keys) in [
+        (
+            TermMode::DISAMBIGUATE_ESC_CODES,
+            KeyboardModes::DISAMBIGUATE_ESC_CODES,
+        ),
+        (
+            TermMode::REPORT_EVENT_TYPES,
+            KeyboardModes::REPORT_EVENT_TYPES,
+        ),
+        (
+            TermMode::REPORT_ALTERNATE_KEYS,
+            KeyboardModes::REPORT_ALTERNATE_KEYS,
+        ),
+        (
+            TermMode::REPORT_ALL_KEYS_AS_ESC,
+            KeyboardModes::REPORT_ALL_KEYS_AS_ESC,
+        ),
+        (
+            TermMode::REPORT_ASSOCIATED_TEXT,
+            KeyboardModes::REPORT_ASSOCIATED_TEXT,
+        ),
+    ] {
+        if mode.contains(term) {
+            out |= keys;
+        }
+    }
+    out
+}
+
+/// The answer to `CSI ? u` (which kitty keyboard modes are on) with only
+/// the first level kept: the other levels are not what the UI sends, so a
+/// program asking must not think they are on. Other replies pass as they
+/// are.
+fn keyboard_report(text: String) -> String {
+    let flags = text
+        .strip_prefix("\x1b[?")
+        .and_then(|t| t.strip_suffix('u'))
+        .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|f| f.parse::<u32>().ok());
+    match flags {
+        Some(flags) => format!("\x1b[?{}u", flags & 1),
+        None => text,
+    }
+}
+
+/// Counts the pushes onto the kitty keyboard mode stack (`CSI > flags u`)
+/// in the server's output. `alacritty_terminal` 0.26 panics on a push once
+/// a stack holds 4096 modes (it trims the title stack instead of the
+/// keyboard one), so a server could close the program with a few
+/// kilobytes of output. Every mode on either stack (the main screen's and
+/// the alternate one's) came from a push since they were last emptied, so
+/// the pushes counted since then are always at least as many as either
+/// stack holds, whatever pops, screen switches and resets did. When the
+/// count gets near the limit, [`Terminal`] empties the stacks and keeps
+/// the mode in force (as FeroSSH's terminal does).
+///
+/// Pops are not counted: which stack a pop shortens cannot be known
+/// without mirroring the emulator, and a count that is too low would let
+/// the panic through. So the stacks are also emptied after 4000 pushes
+/// that were popped again, and a mode saved beneath the one in force then
+/// is lost: the program beneath gets xterm's keys until it pushes again.
+/// A program pushes once when it starts, so this takes thousands of
+/// programs started in one terminal.
+struct PushGuard {
+    parser: alacritty_terminal::vte::Parser,
+    /// Pushes since the stacks were last emptied.
+    depth: usize,
+}
+
+impl Default for PushGuard {
+    fn default() -> Self {
+        Self {
+            parser: alacritty_terminal::vte::Parser::new(),
+            depth: 0,
+        }
+    }
+}
+
+impl PushGuard {
+    /// The count at which the stacks are emptied, below the emulator's 4096.
+    const LIMIT: usize = 4000;
+
+    /// Looks at the next output. Far from the limit it only counts; near
+    /// it, it returns where each push ends (just past its final byte) for
+    /// [`Terminal::advance`] to count it there, emptying the stacks first
+    /// when needed.
+    fn scan(&mut self, bytes: &[u8]) -> Vec<usize> {
+        let mut count = PushCount(0);
+        // A push takes four bytes at least, and one may have started in
+        // the output before.
+        if self.depth + bytes.len() / 4 + 1 < Self::LIMIT {
+            self.parser.advance(&mut count, bytes);
+            self.depth += count.0;
+            return Vec::new();
+        }
+        let mut ends = Vec::new();
+        for (at, byte) in bytes.iter().enumerate() {
+            self.parser.advance(&mut count, std::slice::from_ref(byte));
+            if count.0 > 0 {
+                count.0 = 0;
+                ends.push(at + 1);
+            }
+        }
+        ends
+    }
+}
+
+struct PushCount(usize);
+
+impl alacritty_terminal::vte::Perform for PushCount {
+    fn csi_dispatch(
+        &mut self,
+        _params: &alacritty_terminal::vte::Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        if action == 'u' && intermediates.first() == Some(&b'>') {
+            self.0 += 1;
+        }
+    }
 }
 
 fn size(cols: u16, rows: u16) -> Size {
@@ -908,5 +1133,65 @@ mod tests {
         assert!(mode.contains(TermMode::BRACKETED_PASTE));
         assert!(mode.contains(TermMode::MOUSE_REPORT_CLICK));
         assert!(mode.contains(TermMode::SGR_MOUSE));
+    }
+
+    fn kitty() -> Terminal {
+        Terminal::new(
+            80,
+            24,
+            TerminalSettings::default().with_kitty_keyboard(true),
+        )
+    }
+
+    #[test]
+    fn kitty_keyboard_is_off_unless_allowed() {
+        let mut t = term(80, 24);
+        t.advance(b"\x1b[>1u");
+        assert!(!t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        t.advance(b"\x1b[?u");
+        assert!(t.take_responses().is_empty());
+    }
+
+    #[test]
+    fn kitty_keyboard_push_pop_and_report() {
+        let mut t = kitty();
+        t.advance(b"\x1b[>1u");
+        assert!(t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        // Only the first level is reported, whatever was asked for.
+        t.advance(b"\x1b[>31u\x1b[?u");
+        assert_eq!(t.take_responses(), b"\x1b[?1u");
+        t.advance(b"\x1b[<2u");
+        assert!(!t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+    }
+
+    #[test]
+    fn turning_kitty_keyboard_off_ends_it() {
+        let mut t = kitty();
+        t.advance(b"\x1b]2;title\x07\x1b[>1u");
+        let _ = t.take_events();
+        t.set_kitty_keyboard(false);
+        assert!(!t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        // Changing it says nothing about the title.
+        assert!(t.take_events().is_empty());
+        t.set_kitty_keyboard(true);
+        t.advance(b"\x1b[>1u");
+        assert!(t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+    }
+
+    #[test]
+    fn endless_kitty_keyboard_pushes_do_not_panic() {
+        let mut t = kitty();
+        // At once and a byte at a time, on both screens.
+        t.advance(&b"\x1b[>1u".repeat(10_000));
+        t.advance(b"\x1b[?1049h");
+        for b in b"\x1b[>1u".repeat(5_000) {
+            t.advance(&[b]);
+        }
+        assert!(t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        t.advance(b"\x1b[?1049l");
+        t.advance(&b"\x1b[>1u\x1b[<u\x1b[>1u".repeat(5_000));
+        assert!(t.term().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        // The mode in force survives emptying the stacks: one pop ends it.
+        t.advance(b"\x1b[<1u");
     }
 }

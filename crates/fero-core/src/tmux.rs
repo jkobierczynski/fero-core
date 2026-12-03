@@ -677,6 +677,8 @@ pub struct Window {
     /// not tmux's automatic one after the program running
     /// (`automatic-rename`).
     pub named: bool,
+    /// The coding agent the window was started for ([`AGENT_OPTION`]).
+    pub agent: Option<String>,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane, once known.
@@ -767,7 +769,16 @@ pub enum Event {
     /// Other clients were detached from the session
     /// ([`Controller::detach_others`]): how many.
     DetachedOthers(usize),
-    /// The window [`Controller::new_window_for`] asked for exists; its
+    /// A window turned out to be a coding agent's ([`Window::agent`]):
+    /// one [`Controller::start_agent`] started, once it is marked.
+    WindowAgent {
+        /// The window.
+        window: WindowId,
+        /// The agent's name.
+        agent: String,
+    },
+    /// The window [`Controller::new_window_for`] (or
+    /// [`Controller::start_agent`]) asked for exists; its
     /// [`Event::WindowAdded`] comes too (before or after).
     WindowCreated {
         /// What the caller passed, to know where to put it.
@@ -814,6 +825,12 @@ enum Expect {
     Window,
     /// `display -t @w` with [`NAME_FORMAT`], for a renamed window.
     WindowName(WindowId),
+    /// `display -p '#{pane_current_path}'` for [`Controller::start_agent`]:
+    /// then the agent's window.
+    AgentCwd(AgentStart),
+    /// `new-window -P -F '#{window_id} #{pane_id}'` for
+    /// [`Controller::start_agent`]: then mark it and type the command.
+    AgentWindow(AgentStart),
     /// Snapshot part 1: the history, wrapped lines joined.
     CaptureHistory(PaneId),
     /// Snapshot part 2: the screen, wrapped lines joined.
@@ -857,6 +874,14 @@ enum Expect {
     WatcherOff,
 }
 
+/// A coding agent being started ([`Controller::start_agent`]).
+#[derive(Debug)]
+struct AgentStart {
+    token: u64,
+    command: String,
+    fallback: Option<String>,
+}
+
 /// Stop sharing, as its replies come in.
 #[derive(Debug, Default)]
 struct Unsharing {
@@ -875,10 +900,38 @@ const SERVER_FORMAT: &str = "#{version} #{socket_path}";
 pub const KEYS_FORMAT: &str = "#{prefix} #{prefix2} #{base-index} #{repeat-time}";
 
 const WINDOW_FORMAT: &str = "#{window_id} #{window_index} #{window_active} #{window_layout} \
-     #{automatic-rename} #{window_name}";
+     #{automatic-rename} #{@ferossh-agent} #{window_name}";
 
 /// Whether a window's name is tmux's automatic one, and the name.
 const NAME_FORMAT: &str = "#{automatic-rename} #{window_name}";
+
+/// The window option that marks a coding agent's window, holding the
+/// agent's name ([`agent_name`]). FeroSSH's name for it, so either
+/// recognises the other's agents, after a reconnect or from another PC.
+pub const AGENT_OPTION: &str = "@ferossh-agent";
+
+/// The short name a coding agent's window is known by: the program of its
+/// command line (`claude` for `claude --resume`, `aider` for
+/// `/opt/bin/aider`, `codex` for `FOO=1 codex`), letters, digits, `.`, `_`
+/// and `-` only, at most 32 (as FeroSSH).
+#[must_use]
+pub fn agent_name(command: &str) -> String {
+    let program = command
+        .split_whitespace()
+        .find(|w| !w.contains('='))
+        .unwrap_or("agent");
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let name: String = program
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(32)
+        .collect();
+    if name.is_empty() {
+        "agent".to_owned()
+    } else {
+        name
+    }
+}
 
 const PANE_FORMAT: &str = "#{cursor_x} #{cursor_y} #{alternate_on} #{cursor_flag} \
      #{insert_flag} #{keypad_cursor_flag} #{keypad_flag} #{mouse_standard_flag} \
@@ -927,6 +980,9 @@ pub struct Controller {
     /// Sizes given to single windows ([`Controller::resize_window`]),
     /// sent again on every attach.
     window_sizes: BTreeMap<WindowId, (u16, u16)>,
+    /// Agents' windows [`Controller::start_agent`] marked, for their
+    /// window list line asked before the mark was set.
+    agent_marks: BTreeMap<WindowId, String>,
     /// tmux's version and socket path, once known ([`Event::Server`]).
     server: Option<(String, String)>,
     /// Stop sharing under way.
@@ -963,6 +1019,7 @@ impl Controller {
             size: (cols.max(2), rows.max(2)),
             session: String::new(),
             window_sizes: BTreeMap::new(),
+            agent_marks: BTreeMap::new(),
             server: None,
             unsharing: None,
         }
@@ -1174,6 +1231,52 @@ impl Controller {
         self.command(&line, Expect::NewWindow(token));
     }
 
+    /// Start coding agent `command` in a window of its own, named and
+    /// marked ([`AGENT_OPTION`]) after it ([`agent_name`]), in the folder
+    /// `pane`'s shell is in as tmux knows it (else `fallback`, else
+    /// tmux's default). The command is typed at the window's shell, so the
+    /// shell stays when the agent exits. The window comes back as
+    /// [`Event::WindowCreated`] with `token`, then [`Event::WindowAgent`].
+    pub fn start_agent(
+        &mut self,
+        token: u64,
+        pane: Option<PaneId>,
+        fallback: Option<&str>,
+        command: &str,
+    ) {
+        let command = command.trim();
+        if command.is_empty() || command.chars().any(char::is_control) {
+            return;
+        }
+        let start = AgentStart {
+            token,
+            command: command.to_owned(),
+            fallback: fallback.map(str::to_owned),
+        };
+        match pane {
+            Some(p) => self.command(
+                &format!("display -p -t {p} '#{{pane_current_path}}'"),
+                Expect::AgentCwd(start),
+            ),
+            None => self.agent_window(start, None),
+        }
+    }
+
+    fn agent_window(&mut self, start: AgentStart, dir: Option<String>) {
+        let mut line = format!(
+            "new-window -d -P -F '#{{window_id}} #{{pane_id}}' -n {}",
+            quote(&agent_name(&start.command))
+        );
+        if let Some(d) = dir
+            .or_else(|| start.fallback.clone())
+            .filter(|d| !d.is_empty())
+        {
+            // tmux expands formats in `-c`.
+            line.push_str(&format!(" -c {}", quote(&d.replace('#', "##"))));
+        }
+        self.command(&line, Expect::AgentWindow(start));
+    }
+
     /// [`Controller::new_window_for`] in the folder `pane`'s shell is in,
     /// as tmux knows it (`#{pane_current_path}`); `fallback` if tmux does
     /// not know it.
@@ -1378,6 +1481,7 @@ impl Controller {
             }
             Notification::WindowClose(id) => {
                 self.window_sizes.remove(&id);
+                self.agent_marks.remove(&id);
                 if let Some(w) = self.windows.remove(&id) {
                     for p in w.layout.map(|l| l.panes()).unwrap_or_default() {
                         self.live.remove(&p);
@@ -1513,18 +1617,23 @@ impl Controller {
 
     fn window_line(&mut self, line: &[u8]) -> Option<(Window, Layout, bool)> {
         let s = String::from_utf8_lossy(line);
-        let mut it = s.splitn(6, ' ');
+        let mut it = s.splitn(7, ' ');
         let id = WindowId::parse(it.next()?)?;
         let index = it.next()?.parse().ok()?;
         let active = it.next()? == "1";
         let layout = Layout::parse(it.next()?)?;
         let auto = it.next().unwrap_or("1") == "1";
+        let agent = Some(it.next().unwrap_or(""))
+            .filter(|a| !a.is_empty())
+            .map(agent_name)
+            .or_else(|| self.agent_marks.get(&id).cloned());
         let name = sanitize::single_line(it.next().unwrap_or(""));
         Some((
             Window {
                 id,
                 index,
                 named: !auto && !name.is_empty(),
+                agent,
                 name,
                 layout: None,
                 active_pane: None,
@@ -1667,6 +1776,50 @@ impl Controller {
             Expect::Window => {
                 if let Some(line) = r.lines.first() {
                     self.add_window(line, false, out);
+                }
+            }
+            Expect::AgentCwd(start) => {
+                let path = r
+                    .lines
+                    .first()
+                    .filter(|_| r.ok)
+                    .map(|l| text(l))
+                    .filter(|p| p.starts_with('/'));
+                self.agent_window(start, path);
+            }
+            Expect::AgentWindow(start) => {
+                let ids = r.lines.first().filter(|_| r.ok).and_then(|l| {
+                    let l = text(l);
+                    let (w, p) = l.trim().split_once(' ')?;
+                    Some((WindowId::parse(w)?, PaneId::parse(p)?))
+                });
+                let Some((window, pane)) = ids else {
+                    out.push(Event::CommandFailed {
+                        command: "new-window".into(),
+                        message: r.lines.first().map(|l| text(l)).unwrap_or_default(),
+                    });
+                    return;
+                };
+                let name = agent_name(&start.command);
+                out.push(Event::WindowCreated {
+                    token: start.token,
+                    window,
+                });
+                self.plain(format!(
+                    "set-option -w -t {window} {AGENT_OPTION} {}",
+                    quote(&name)
+                ));
+                let mut keys = start.command.clone().into_bytes();
+                keys.push(b'\r');
+                self.send_keys(pane, &keys);
+                // Its window list line may have been asked before the mark.
+                self.agent_marks.insert(window, name.clone());
+                if let Some(w) = self.windows.get_mut(&window) {
+                    w.agent = Some(name.clone());
+                    out.push(Event::WindowAgent {
+                        window,
+                        agent: name,
+                    });
                 }
             }
             Expect::WindowName(id) => {
@@ -2284,11 +2437,84 @@ mod tests {
     }
 
     #[test]
+    fn agent_names_are_the_program() {
+        assert_eq!(agent_name("claude --resume"), "claude");
+        assert_eq!(agent_name("/opt/bin/aider --model x"), "aider");
+        assert_eq!(agent_name("FOO=1 codex"), "codex");
+        assert_eq!(agent_name("rm;x$(y)"), "rmxy");
+        assert_eq!(agent_name("   "), "agent");
+    }
+
+    #[test]
+    fn an_agent_starts_in_a_marked_window_in_the_panes_folder() {
+        let mut c = attached_to("3.4", "/tmp/tmux-1000/default");
+        c.start_agent(7, Some(PaneId(3)), Some("/fallback"), " claude --resume ");
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "display -p -t %3 '#{pane_current_path}'\n"
+        );
+        assert!(c.handle(reply(&["/srv/my #1"])).is_empty());
+        assert_eq!(
+            String::from_utf8(c.take_output()).unwrap(),
+            "new-window -d -P -F '#{window_id} #{pane_id}' -n 'claude' -c '/srv/my ##1'\n"
+        );
+        // tmux says the window is there before the reply; its line,
+        // asked at once, does not have the mark yet.
+        c.handle(note("%window-add @4"));
+        let ev = c.handle(reply(&["@4 %9"]));
+        assert_eq!(
+            ev,
+            vec![Event::WindowCreated {
+                token: 7,
+                window: WindowId(4)
+            }]
+        );
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        let lines: Vec<&str> = cmds.lines().collect();
+        assert!(lines[0].starts_with("display -p -t @4 "), "{cmds}");
+        assert_eq!(lines[1], "set-option -w -t @4 @ferossh-agent 'claude'");
+        assert_eq!(
+            lines[2],
+            "send-keys -t %9 -H 63 6c 61 75 64 65 20 2d 2d 72 65 73 75 6d 65 0d"
+        );
+        let ev = c.handle(reply(&["@4 1 0 b25e,80x24,0,0,9 1  claude"]));
+        assert!(
+            matches!(&ev[0], Event::WindowAdded(w) if w.agent.as_deref() == Some("claude")),
+            "{ev:?}"
+        );
+        // A window tmux lists with the mark (another PC started it).
+        while !c.expect.is_empty() {
+            c.handle(reply(&[]));
+        }
+        c.handle(note("%window-add @5"));
+        c.take_output();
+        let ev = c.handle(reply(&["@5 2 0 b25e,80x24,0,0,10 1 codex codex"]));
+        assert!(
+            matches!(&ev[0], Event::WindowAdded(w) if w.agent.as_deref() == Some("codex") && w.name == "codex")
+        );
+        // Folder unknown: the fallback; no pane: straight to the window.
+        while !c.expect.is_empty() {
+            c.handle(reply(&[]));
+        }
+        c.take_output();
+        c.start_agent(8, Some(PaneId(3)), Some("/home/u"), "aider");
+        c.handle(failed(&["no pane"]));
+        c.start_agent(9, None, None, "x");
+        let cmds = String::from_utf8(c.take_output()).unwrap();
+        assert!(cmds.contains("-n 'aider' -c '/home/u'\n"), "{cmds}");
+        assert!(cmds.ends_with("-n 'x'\n"), "{cmds}");
+        // Nothing for an empty command or one with control characters.
+        c.start_agent(10, None, None, "  ");
+        c.start_agent(10, None, None, "a\nb");
+        assert!(c.take_output().is_empty());
+    }
+
+    #[test]
     fn a_window_knows_whether_its_name_was_given() {
         let mut c = attached_to("3.4", "/tmp/tmux-1000/default");
         c.handle(note("%window-add @1"));
         c.take_output();
-        let ev = c.handle(reply(&["@1 1 0 b25e,80x24,0,0,2 1 bash"]));
+        let ev = c.handle(reply(&["@1 1 0 b25e,80x24,0,0,2 1  bash"]));
         assert!(matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && !w.named));
         while !c.expect.is_empty() {
             c.handle(reply(&[]));
@@ -2387,7 +2613,7 @@ mod tests {
                 value: None
             }]
         );
-        let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 1 bash"]));
+        let ev = c.handle(reply(&["@0 0 1 b25d,80x24,0,0,0 1  bash"]));
         assert!(
             matches!(&ev[0], Event::WindowAdded(w) if w.name == "bash" && w.index == 0 && !w.named)
         );
@@ -2462,7 +2688,7 @@ mod tests {
                 .unwrap()
                 .starts_with("display -p -t @1 ")
         );
-        let ev = c.handle(reply(&["@1 1 1 b25e,80x24,0,0,2 0 w2"]));
+        let ev = c.handle(reply(&["@1 1 1 b25e,80x24,0,0,2 0  w2"]));
         assert!(ev.contains(&Event::PaneOutput {
             pane: PaneId(2),
             data: b"prompt".to_vec()

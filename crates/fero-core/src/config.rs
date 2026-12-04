@@ -171,6 +171,10 @@ pub struct Profile {
     /// `115200,8N1,rtscts`; see [`crate::serial`].
     #[serde(default, skip_serializing_if = "LineSettings::is_default")]
     pub serial: LineSettings,
+    /// The server program a [`Kind::Mosh`] profile starts over SSH: a name
+    /// looked up in the remote `PATH`, or a path. Empty: `mosh-server`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mosh_server: String,
 }
 
 /// What a connection opens once logged in.
@@ -194,6 +198,11 @@ pub enum Kind {
     /// default). Nothing is encrypted; the application should say so.
     /// The other SSH fields are not used.
     Telnet,
+    /// A Mosh terminal (mobile shell): SSH logs in with the profile's SSH
+    /// fields and starts `mosh-server` ([`Profile::mosh_server`]), then
+    /// the terminal runs over encrypted UDP that survives roaming and
+    /// sleep. No forwards, agent or SFTP: only the terminal.
+    Mosh,
 }
 
 impl Kind {
@@ -209,6 +218,13 @@ impl Kind {
     #[must_use]
     pub fn is_ssh(self) -> bool {
         matches!(self, Self::Terminal | Self::Sftp)
+    }
+
+    /// Whether logging in is SSH, so the SSH fields (user, authentication,
+    /// host keys, jump hosts) apply: SSH itself, and Mosh's bootstrap.
+    #[must_use]
+    pub fn logs_in_with_ssh(self) -> bool {
+        matches!(self, Self::Terminal | Self::Sftp | Self::Mosh)
     }
 }
 
@@ -330,6 +346,9 @@ pub enum ProfileError {
     /// A serial profile's port is not `COM1`..`COM256` or a `/dev/` path.
     #[error("the serial port must be COM1 to COM256 or a /dev/ path")]
     InvalidSerialPort,
+    /// A Mosh profile's server program holds a control character.
+    #[error("the mosh server program must be one line")]
+    InvalidMoshServer,
 }
 
 impl Profile {
@@ -362,6 +381,7 @@ impl Profile {
             kind: Kind::Terminal,
             password_command: String::new(),
             serial: LineSettings::default(),
+            mosh_server: String::new(),
         }
     }
 
@@ -388,6 +408,21 @@ impl Profile {
         p.port = port;
         p.auto_reconnect = false;
         p
+    }
+
+    /// A Mosh profile: SSH as `user` on `host:port` to start the server.
+    #[must_use]
+    pub fn mosh(name: impl Into<String>, host: impl Into<String>, user: impl Into<String>) -> Self {
+        let mut p = Self::new(name, host, user);
+        p.kind = Kind::Mosh;
+        p
+    }
+
+    /// The program a Mosh profile starts on the host.
+    #[must_use]
+    pub fn mosh_server_program(&self) -> &str {
+        let s = self.mosh_server.trim();
+        if s.is_empty() { "mosh-server" } else { s }
     }
 
     /// A random 128-bit identifier as 32 hex digits.
@@ -434,6 +469,11 @@ impl Profile {
                 } else {
                     Ok(())
                 };
+            }
+            Kind::Mosh => {
+                if self.mosh_server.chars().any(char::is_control) {
+                    return Err(ProfileError::InvalidMoshServer);
+                }
             }
             Kind::Terminal | Kind::Sftp => {}
         }
@@ -532,6 +572,17 @@ impl Profile {
             Kind::Serial => return self.host.trim().to_owned(),
             Kind::Telnet if self.port == 23 => return format!("telnet://{}", self.host.trim()),
             Kind::Telnet => return format!("telnet://{}:{}", self.host.trim(), self.port),
+            Kind::Mosh if self.port == 22 => {
+                return format!("mosh://{}@{}", self.user.trim(), self.host.trim());
+            }
+            Kind::Mosh => {
+                return format!(
+                    "mosh://{}@{}:{}",
+                    self.user.trim(),
+                    self.host.trim(),
+                    self.port
+                );
+            }
             _ => {}
         }
         if self.port == 22 {
@@ -761,6 +812,34 @@ mod tests {
             !toml::to_string(&Profile::new("a", "h", "u"))
                 .unwrap()
                 .contains("serial")
+        );
+    }
+
+    #[test]
+    fn mosh_profiles() {
+        let mut m = Profile::mosh("laptop", "box.example.org", "jurgen");
+        assert_eq!(m.validate(), Ok(()));
+        assert!(!m.kind.is_ssh());
+        assert!(m.kind.logs_in_with_ssh());
+        assert_eq!(m.destination(), "mosh://jurgen@box.example.org");
+        assert_eq!(m.mosh_server_program(), "mosh-server");
+        let text = toml::to_string(&m).unwrap();
+        assert!(text.contains("kind = \"mosh\""), "{text}");
+        assert!(!text.contains("mosh_server"));
+        m.mosh_server = "/opt/mosh/bin/mosh-server".into();
+        m.port = 2222;
+        let back: Profile = toml::from_str(&toml::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.kind, Kind::Mosh);
+        assert_eq!(back.mosh_server_program(), "/opt/mosh/bin/mosh-server");
+        assert_eq!(back.destination(), "mosh://jurgen@box.example.org:2222");
+        m.mosh_server = "a\nb".into();
+        assert_eq!(m.validate(), Err(ProfileError::InvalidMoshServer));
+        m.mosh_server.clear();
+        m.user.clear();
+        assert_eq!(
+            m.validate(),
+            Err(ProfileError::EmptyUser),
+            "SSH rules apply"
         );
     }
 

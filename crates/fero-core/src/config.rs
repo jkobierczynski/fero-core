@@ -203,6 +203,16 @@ pub enum Kind {
     /// the terminal runs over encrypted UDP that survives roaming and
     /// sleep. No forwards, agent or SFTP: only the terminal.
     Mosh,
+    /// A Windows remote desktop (RDP) on [`Profile::host`] and
+    /// [`Profile::port`] (3389 by default); [`Profile::user`] is the
+    /// desktop's user name (asked for when empty). With jump hosts the
+    /// desktop is reached through the last one's SSH connection; without,
+    /// directly. The other SSH fields are not used.
+    Rdp,
+    /// A VNC desktop on [`Profile::host`] and [`Profile::port`] (5900 by
+    /// default), reached as an [`Kind::Rdp`] one is. Not encrypted unless
+    /// through jump hosts; the application should say so.
+    Vnc,
 }
 
 impl Kind {
@@ -225,6 +235,24 @@ impl Kind {
     #[must_use]
     pub fn logs_in_with_ssh(self) -> bool {
         matches!(self, Self::Terminal | Self::Sftp | Self::Mosh)
+    }
+
+    /// Whether the connection is a remote desktop (RDP or VNC).
+    #[must_use]
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::Rdp | Self::Vnc)
+    }
+
+    /// The port a connection of this kind usually has.
+    #[must_use]
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Telnet => 23,
+            Self::Rdp => 3389,
+            Self::Vnc => 5900,
+            Self::Serial => 0,
+            _ => 22,
+        }
     }
 }
 
@@ -418,6 +446,21 @@ impl Profile {
         p
     }
 
+    /// A remote desktop profile of `kind` ([`Kind::Rdp`] or
+    /// [`Kind::Vnc`]) on `host` at the kind's usual port.
+    #[must_use]
+    pub fn desktop(
+        name: impl Into<String>,
+        kind: Kind,
+        host: impl Into<String>,
+        user: impl Into<String>,
+    ) -> Self {
+        let mut p = Self::new(name, host, user);
+        p.kind = kind;
+        p.port = kind.default_port();
+        p
+    }
+
     /// The program a Mosh profile starts on the host.
     #[must_use]
     pub fn mosh_server_program(&self) -> &str {
@@ -474,6 +517,37 @@ impl Profile {
                 if self.mosh_server.chars().any(char::is_control) {
                     return Err(ProfileError::InvalidMoshServer);
                 }
+            }
+            Kind::Rdp | Kind::Vnc => {
+                let host = self.host.trim();
+                if host.is_empty() {
+                    return Err(ProfileError::EmptyHost);
+                }
+                if host.starts_with('-')
+                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(ProfileError::InvalidHost);
+                }
+                if self.user.chars().any(char::is_control) {
+                    return Err(ProfileError::InvalidUser);
+                }
+                if self.port == 0 {
+                    return Err(ProfileError::InvalidPort);
+                }
+                if self.jump.len() > MAX_JUMPS {
+                    return Err(ProfileError::TooManyJumps);
+                }
+                for hop in &self.jump {
+                    if let JumpHost::Destination(d) = hop {
+                        Self::parse_destination(d, "").validate().map_err(|e| {
+                            ProfileError::InvalidJump {
+                                hop: d.clone(),
+                                problem: Box::new(e),
+                            }
+                        })?;
+                    }
+                }
+                return Ok(());
             }
             Kind::Terminal | Kind::Sftp => {}
         }
@@ -582,6 +656,21 @@ impl Profile {
                     self.host.trim(),
                     self.port
                 );
+            }
+            Kind::Rdp | Kind::Vnc => {
+                let scheme = if self.kind == Kind::Rdp { "rdp" } else { "vnc" };
+                let user = self.user.trim();
+                let at = if user.is_empty() || self.kind == Kind::Vnc {
+                    String::new()
+                } else {
+                    format!("{user}@")
+                };
+                let host = self.host.trim();
+                return if self.port == self.kind.default_port() {
+                    format!("{scheme}://{at}{host}")
+                } else {
+                    format!("{scheme}://{at}{host}:{}", self.port)
+                };
             }
             _ => {}
         }
@@ -841,6 +930,37 @@ mod tests {
             Err(ProfileError::EmptyUser),
             "SSH rules apply"
         );
+    }
+
+    #[test]
+    fn desktop_profiles() {
+        let mut r = Profile::desktop("win", Kind::Rdp, "win.example.org", "jurgen");
+        assert_eq!(r.port, 3389);
+        assert_eq!(r.validate(), Ok(()));
+        assert!(r.kind.is_desktop() && !r.kind.is_ssh() && !r.kind.logs_in_with_ssh());
+        assert_eq!(r.destination(), "rdp://jurgen@win.example.org");
+        r.user.clear();
+        assert_eq!(r.validate(), Ok(()), "the user is asked for");
+        r.port = 3390;
+        assert_eq!(r.destination(), "rdp://win.example.org:3390");
+        let text = toml::to_string(&r).unwrap();
+        assert!(text.contains("kind = \"rdp\""), "{text}");
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back.kind, Kind::Rdp);
+        r.jump = vec![JumpHost::Destination("ops@bastion".into())];
+        assert_eq!(r.validate(), Ok(()));
+        r.jump = vec![JumpHost::Destination("bastion".into())];
+        assert!(
+            matches!(r.validate(), Err(ProfileError::InvalidJump { .. })),
+            "a jump host needs its own SSH user"
+        );
+        let mut v = Profile::desktop("pi", Kind::Vnc, "pi.local", "ignored");
+        assert_eq!(v.destination(), "vnc://pi.local");
+        v.port = 5901;
+        assert_eq!(v.destination(), "vnc://pi.local:5901");
+        v.host = "-oProxy".into();
+        assert_eq!(v.validate(), Err(ProfileError::InvalidHost));
+        assert_eq!(Kind::Telnet.default_port(), 23);
     }
 
     #[test]

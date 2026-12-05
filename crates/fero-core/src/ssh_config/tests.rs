@@ -729,3 +729,14 @@ fn verify_host_key_dns_from_the_config() {
     assert_eq!(p("Host h\n  VerifyHostKeyDNS yes\n"), V::Yes);
     assert_eq!(p("Host h\n  VerifyHostKeyDNS no\n"), V::No);
 }
+
+#[test]
+fn a_hosts_tag_becomes_its_profile_tag() {
+    let text = "Host web\n    Tag production\nHost odd\n    Tag \"two words\"\nHost plain\n";
+    let web = profile_for(text, "web", &NoIncludes, &CTX, None).unwrap();
+    assert_eq!(web.profile.tags, ["production"]);
+    let plain = profile_for(text, "plain", &NoIncludes, &CTX, None).unwrap();
+    assert!(plain.profile.tags.is_empty());
+    let odd = profile_for(text, "odd", &NoIncludes, &CTX, None).unwrap();
+    assert!(odd.profile.tags.is_empty(), "{:?}", odd.profile.tags);
+}

@@ -175,6 +175,26 @@ pub struct Profile {
     /// looked up in the remote `PATH`, or a path. Empty: `mosh-server`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mosh_server: String,
+    /// Tags, for finding connections and for the rules (theme, security)
+    /// an application applies by tag; compared without regard to case.
+    /// A host in `~/.ssh/config` gets its `Tag` (OpenSSH 9.4+). At most
+    /// [`MAX_TAGS`], each a word of up to [`MAX_TAG_LEN`] characters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// The most tags a profile may have.
+pub const MAX_TAGS: usize = 32;
+/// The longest tag, in characters.
+pub const MAX_TAG_LEN: usize = 64;
+
+/// Whether `tag` is usable: not empty, at most [`MAX_TAG_LEN`]
+/// characters, without whitespace or control characters.
+#[must_use]
+pub fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.chars().count() <= MAX_TAG_LEN
+        && !tag.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// What a connection opens once logged in.
@@ -303,6 +323,12 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileError {
+    /// A tag is empty, too long, or has whitespace or control characters.
+    #[error("the tag {0:?} is not valid (one word of at most 64 characters)")]
+    InvalidTag(String),
+    /// More than [`MAX_TAGS`] tags.
+    #[error("too many tags (at most {MAX_TAGS})")]
+    TooManyTags,
     /// The host is empty.
     #[error("the host is empty")]
     EmptyHost,
@@ -410,6 +436,7 @@ impl Profile {
             password_command: String::new(),
             serial: LineSettings::default(),
             mosh_server: String::new(),
+            tags: Vec::new(),
         }
     }
 
@@ -484,6 +511,14 @@ impl Profile {
     /// # Errors
     /// The first problem found.
     pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.tags.len() > MAX_TAGS {
+            return Err(ProfileError::TooManyTags);
+        }
+        if let Some(t) = self.tags.iter().find(|t| !valid_tag(t)) {
+            return Err(ProfileError::InvalidTag(
+                t.chars().take(MAX_TAG_LEN).collect(),
+            ));
+        }
         match self.kind {
             Kind::Serial => {
                 return if self.host.trim().is_empty() {
@@ -870,6 +905,27 @@ impl ProfileList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_round_trip_and_are_checked() {
+        let mut p = Profile::new("web", "web.example", "me");
+        assert!(!toml::to_string(&p).unwrap().contains("tags"));
+        p.tags = vec!["production".into(), "équipe-1".into()];
+        assert_eq!(p.validate(), Ok(()));
+        let back: Profile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.tags, p.tags);
+        p.tags.push("two words".into());
+        assert_eq!(
+            p.validate(),
+            Err(ProfileError::InvalidTag("two words".into()))
+        );
+        p.tags = vec![String::new()];
+        assert!(p.validate().is_err());
+        p.tags = (0..=MAX_TAGS).map(|i| format!("t{i}")).collect();
+        assert_eq!(p.validate(), Err(ProfileError::TooManyTags));
+        assert!(!valid_tag(&"x".repeat(MAX_TAG_LEN + 1)));
+        assert!(valid_tag(&"é".repeat(MAX_TAG_LEN)));
+    }
 
     #[test]
     fn serial_and_telnet_profiles() {

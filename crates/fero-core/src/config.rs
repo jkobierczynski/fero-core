@@ -236,6 +236,10 @@ pub enum Kind {
     /// SSH tunnels only: log in and run the profile's forwards, with no
     /// shell (`ssh -N`, `SessionType none`).
     Tunnels,
+    /// A terminal on this computer, not a connection: [`Profile::host`]
+    /// is the program to run (empty: the user's login shell). No network,
+    /// so none of the other fields are used.
+    Local,
 }
 
 impl Kind {
@@ -276,7 +280,7 @@ impl Kind {
             Self::Telnet => 23,
             Self::Rdp => 3389,
             Self::Vnc => 5900,
-            Self::Serial => 0,
+            Self::Serial | Self::Local => 0,
             _ => 22,
         }
     }
@@ -526,6 +530,13 @@ impl Profile {
             ));
         }
         match self.kind {
+            Kind::Local => {
+                return if self.host.chars().any(char::is_control) {
+                    Err(ProfileError::InvalidHost)
+                } else {
+                    Ok(())
+                };
+            }
             Kind::Serial => {
                 return if self.host.trim().is_empty() {
                     Err(ProfileError::EmptyHost)
@@ -685,6 +696,8 @@ impl Profile {
     pub fn destination(&self) -> String {
         match self.kind {
             Kind::Serial => return self.host.trim().to_owned(),
+            Kind::Local if self.host.trim().is_empty() => return "local shell".to_owned(),
+            Kind::Local => return format!("local: {}", self.host.trim()),
             Kind::Telnet if self.port == 23 => return format!("telnet://{}", self.host.trim()),
             Kind::Telnet => return format!("telnet://{}:{}", self.host.trim(), self.port),
             Kind::Mosh if self.port == 22 => {
@@ -1033,6 +1046,18 @@ mod tests {
         let text = toml::to_string(&p).unwrap();
         assert!(text.contains("kind = \"sftp\""), "{text}");
         assert_eq!(toml::from_str::<Profile>(&text).unwrap(), p);
+        let mut l = Profile::new("here", "", "");
+        l.kind = Kind::Local;
+        assert_eq!(l.validate(), Ok(()));
+        assert_eq!(l.destination(), "local shell");
+        l.host = "htop -d 5".into();
+        assert_eq!(
+            (l.validate(), l.destination().as_str()),
+            (Ok(()), "local: htop -d 5")
+        );
+        l.host = "a\nb".into();
+        assert!(l.validate().is_err());
+        assert!(!Kind::Local.is_ssh() && !Kind::Local.logs_in_with_ssh());
         p.kind = Kind::Tunnels;
         let t = toml::to_string(&p).unwrap();
         assert!(t.contains("kind = \"tunnels\""), "{t}");

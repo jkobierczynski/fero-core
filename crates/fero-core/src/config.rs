@@ -257,7 +257,10 @@ impl Kind {
     /// host keys, jump hosts) apply: SSH itself, and Mosh's bootstrap.
     #[must_use]
     pub fn logs_in_with_ssh(self) -> bool {
-        matches!(self, Self::Terminal | Self::Sftp | Self::Tunnels | Self::Mosh)
+        matches!(
+            self,
+            Self::Terminal | Self::Sftp | Self::Tunnels | Self::Mosh
+        )
     }
 
     /// Whether the connection is a remote desktop (RDP or VNC).

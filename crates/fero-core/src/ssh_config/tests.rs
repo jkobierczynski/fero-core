@@ -732,7 +732,8 @@ fn verify_host_key_dns_from_the_config() {
 
 #[test]
 fn session_type_none_is_tunnels_only() {
-    let text = "Host t\n  SessionType none\n  LocalForward 8080 db:80\nHost s\n  SessionType subsystem\n";
+    let text =
+        "Host t\n  SessionType none\n  LocalForward 8080 db:80\nHost s\n  SessionType subsystem\n";
     let t = profile_for(text, "t", &NoIncludes, &CTX, None).unwrap();
     assert_eq!(t.profile.kind, crate::config::Kind::Tunnels);
     assert_eq!(t.profile.forwards.len(), 1);

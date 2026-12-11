@@ -233,6 +233,9 @@ pub enum Kind {
     /// default), reached as an [`Kind::Rdp`] one is. Not encrypted unless
     /// through jump hosts; the application should say so.
     Vnc,
+    /// SSH tunnels only: log in and run the profile's forwards, with no
+    /// shell (`ssh -N`, `SessionType none`).
+    Tunnels,
 }
 
 impl Kind {
@@ -247,14 +250,14 @@ impl Kind {
     /// fields apply.
     #[must_use]
     pub fn is_ssh(self) -> bool {
-        matches!(self, Self::Terminal | Self::Sftp)
+        matches!(self, Self::Terminal | Self::Sftp | Self::Tunnels)
     }
 
     /// Whether logging in is SSH, so the SSH fields (user, authentication,
     /// host keys, jump hosts) apply: SSH itself, and Mosh's bootstrap.
     #[must_use]
     pub fn logs_in_with_ssh(self) -> bool {
-        matches!(self, Self::Terminal | Self::Sftp | Self::Mosh)
+        matches!(self, Self::Terminal | Self::Sftp | Self::Tunnels | Self::Mosh)
     }
 
     /// Whether the connection is a remote desktop (RDP or VNC).
@@ -584,7 +587,7 @@ impl Profile {
                 }
                 return Ok(());
             }
-            Kind::Terminal | Kind::Sftp => {}
+            Kind::Terminal | Kind::Sftp | Kind::Tunnels => {}
         }
         let host = self.host.trim();
         if host.is_empty() {
@@ -1027,6 +1030,11 @@ mod tests {
         let text = toml::to_string(&p).unwrap();
         assert!(text.contains("kind = \"sftp\""), "{text}");
         assert_eq!(toml::from_str::<Profile>(&text).unwrap(), p);
+        p.kind = Kind::Tunnels;
+        let t = toml::to_string(&p).unwrap();
+        assert!(t.contains("kind = \"tunnels\""), "{t}");
+        assert!(Kind::Tunnels.is_ssh() && Kind::Tunnels.logs_in_with_ssh());
+        assert_eq!(Kind::Tunnels.default_port(), 22);
         // A file from before the field: a terminal.
         let old = text.replace("kind = \"sftp\"\n", "");
         assert_eq!(

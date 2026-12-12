@@ -111,6 +111,7 @@ fn forwards_accumulate() {
 Host db
     LocalForward 5432 localhost:5432
     RemoteForward 9000 localhost:3000
+    RemoteForward 1081
     LocalForward nonsense
     LocalForward /tmp/sock /var/run/docker.sock
     LocalForward 192.168.1.5:8080 web:80
@@ -131,6 +132,8 @@ Host *
             // GatewayPorts yes: no listen address means every interface.
             "local *:5432 -> localhost:5432",
             "remote localhost:9000 -> localhost:3000",
+            // No target: SOCKS on the server; GatewayPorts is the server's.
+            "remote SOCKS localhost:1081",
             "local 192.168.1.5:8080 -> web:80",
             "SOCKS *:1080",
         ]

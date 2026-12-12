@@ -288,7 +288,7 @@ impl HostConfig {
                     match &mut f {
                         Forward::Local { bind_address, .. }
                         | Forward::Dynamic { bind_address, .. } => "*".clone_into(bind_address),
-                        Forward::Remote { .. } => {}
+                        Forward::Remote { .. } | Forward::RemoteDynamic { .. } => {}
                     }
                 }
                 f
@@ -612,13 +612,14 @@ fn host_line_matches(patterns: &[String], name: &str) -> bool {
 
 /// A `LocalForward` / `RemoteForward` / `DynamicForward` line: the listen
 /// side (`[addr:]port`) and, except for dynamic, the target
-/// (`host:port`). Unix sockets and `-R port` SOCKS are not supported and
-/// are left out. Also says whether a listen address was given.
+/// (`host:port`). A `RemoteForward` with no target is a remote SOCKS
+/// forward. Unix sockets are not supported and are left out. Also says
+/// whether a listen address was given.
 fn config_forward(kind: ForwardKind, args: &[String]) -> Option<(Forward, bool)> {
     let listen = args.first()?;
     let explicit = listen.contains(':');
     let text = match (kind, args) {
-        (ForwardKind::Dynamic, [_]) => listen.clone(),
+        (ForwardKind::Dynamic | ForwardKind::Remote, [_]) => listen.clone(),
         (ForwardKind::Local | ForwardKind::Remote, [_, target]) => format!("{listen}:{target}"),
         _ => return None,
     };

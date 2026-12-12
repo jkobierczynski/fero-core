@@ -53,7 +53,9 @@ COMMAND="uname -a"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
   # Win32-OpenSSH passes a PTY exec command to its DefaultShell (`bash -c`)
   # unquoted, so only the first word would run. Use a one-word script path.
-  printf '#!/bin/sh\nuname -a\n' > "$D/uname.sh"
+  # The sleep lets ConPTY pass the output on before the process exits; without
+  # it the screen sometimes comes back empty.
+  printf '#!/bin/sh\nuname -a\nsleep 2\n' > "$D/uname.sh"
   COMMAND="$DM/uname.sh"
   ;;
 esac

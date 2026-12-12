@@ -1074,6 +1074,17 @@ pub fn profile_for(
     p.id = format!("{ID_PREFIX}{}", destination.trim());
     p.port = port.or(cfg.port).unwrap_or(22);
     p.group = folder.unwrap_or_default().to_owned();
+    // OpenSSH's `Tag` is one word; keep it if it is a usable tag.
+    p.tags = cfg
+        .tag
+        .iter()
+        .filter(|t| crate::config::valid_tag(t))
+        .cloned()
+        .collect();
+    // `SessionType none` (`ssh -N`): only the forwards.
+    if cfg.session_type == Some(SessionType::None) {
+        p.kind = crate::config::Kind::Tunnels;
+    }
     if let Some(f) = cfg.identity_files.first() {
         p.auth = AuthPreference::KeyFile {
             path: expand_path(f, ctx.home, ctx.local_user, &host, &user),
@@ -1142,7 +1153,10 @@ pub fn profile_for(
         "RemoteCommand",
     );
     note(cfg.request_tty.is_some(), "RequestTTY");
-    note(cfg.session_type.is_some(), "SessionType");
+    note(
+        cfg.session_type.is_some_and(|t| t != SessionType::None),
+        "SessionType",
+    );
     note(!cfg.send_env.is_empty(), "SendEnv");
     note(!cfg.set_env.is_empty(), "SetEnv");
     note(

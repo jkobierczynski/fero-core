@@ -729,3 +729,27 @@ fn verify_host_key_dns_from_the_config() {
     assert_eq!(p("Host h\n  VerifyHostKeyDNS yes\n"), V::Yes);
     assert_eq!(p("Host h\n  VerifyHostKeyDNS no\n"), V::No);
 }
+
+#[test]
+fn session_type_none_is_tunnels_only() {
+    let text =
+        "Host t\n  SessionType none\n  LocalForward 8080 db:80\nHost s\n  SessionType subsystem\n";
+    let t = profile_for(text, "t", &NoIncludes, &CTX, None).unwrap();
+    assert_eq!(t.profile.kind, crate::config::Kind::Tunnels);
+    assert_eq!(t.profile.forwards.len(), 1);
+    assert!(!t.ignored.contains(&"SessionType"), "{:?}", t.ignored);
+    let s = profile_for(text, "s", &NoIncludes, &CTX, None).unwrap();
+    assert_eq!(s.profile.kind, crate::config::Kind::Terminal);
+    assert!(s.ignored.contains(&"SessionType"));
+}
+
+#[test]
+fn a_hosts_tag_becomes_its_profile_tag() {
+    let text = "Host web\n    Tag production\nHost odd\n    Tag \"two words\"\nHost plain\n";
+    let web = profile_for(text, "web", &NoIncludes, &CTX, None).unwrap();
+    assert_eq!(web.profile.tags, ["production"]);
+    let plain = profile_for(text, "plain", &NoIncludes, &CTX, None).unwrap();
+    assert!(plain.profile.tags.is_empty());
+    let odd = profile_for(text, "odd", &NoIncludes, &CTX, None).unwrap();
+    assert!(odd.profile.tags.is_empty(), "{:?}", odd.profile.tags);
+}

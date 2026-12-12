@@ -171,6 +171,30 @@ pub struct Profile {
     /// `115200,8N1,rtscts`; see [`crate::serial`].
     #[serde(default, skip_serializing_if = "LineSettings::is_default")]
     pub serial: LineSettings,
+    /// The server program a [`Kind::Mosh`] profile starts over SSH: a name
+    /// looked up in the remote `PATH`, or a path. Empty: `mosh-server`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mosh_server: String,
+    /// Tags, for finding connections and for the rules (theme, security)
+    /// an application applies by tag; compared without regard to case.
+    /// A host in `~/.ssh/config` gets its `Tag` (OpenSSH 9.4+). At most
+    /// [`MAX_TAGS`], each a word of up to [`MAX_TAG_LEN`] characters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// The most tags a profile may have.
+pub const MAX_TAGS: usize = 32;
+/// The longest tag, in characters.
+pub const MAX_TAG_LEN: usize = 64;
+
+/// Whether `tag` is usable: not empty, at most [`MAX_TAG_LEN`]
+/// characters, without whitespace or control characters.
+#[must_use]
+pub fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.chars().count() <= MAX_TAG_LEN
+        && !tag.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// What a connection opens once logged in.
@@ -194,6 +218,28 @@ pub enum Kind {
     /// default). Nothing is encrypted; the application should say so.
     /// The other SSH fields are not used.
     Telnet,
+    /// A Mosh terminal (mobile shell): SSH logs in with the profile's SSH
+    /// fields and starts `mosh-server` ([`Profile::mosh_server`]), then
+    /// the terminal runs over encrypted UDP that survives roaming and
+    /// sleep. No forwards, agent or SFTP: only the terminal.
+    Mosh,
+    /// A Windows remote desktop (RDP) on [`Profile::host`] and
+    /// [`Profile::port`] (3389 by default); [`Profile::user`] is the
+    /// desktop's user name (asked for when empty). With jump hosts the
+    /// desktop is reached through the last one's SSH connection; without,
+    /// directly. The other SSH fields are not used.
+    Rdp,
+    /// A VNC desktop on [`Profile::host`] and [`Profile::port`] (5900 by
+    /// default), reached as an [`Kind::Rdp`] one is. Not encrypted unless
+    /// through jump hosts; the application should say so.
+    Vnc,
+    /// SSH tunnels only: log in and run the profile's forwards, with no
+    /// shell (`ssh -N`, `SessionType none`).
+    Tunnels,
+    /// A terminal on this computer, not a connection: [`Profile::host`]
+    /// is the program to run (empty: the user's login shell). No network,
+    /// so none of the other fields are used.
+    Local,
 }
 
 impl Kind {
@@ -208,7 +254,35 @@ impl Kind {
     /// fields apply.
     #[must_use]
     pub fn is_ssh(self) -> bool {
-        matches!(self, Self::Terminal | Self::Sftp)
+        matches!(self, Self::Terminal | Self::Sftp | Self::Tunnels)
+    }
+
+    /// Whether logging in is SSH, so the SSH fields (user, authentication,
+    /// host keys, jump hosts) apply: SSH itself, and Mosh's bootstrap.
+    #[must_use]
+    pub fn logs_in_with_ssh(self) -> bool {
+        matches!(
+            self,
+            Self::Terminal | Self::Sftp | Self::Tunnels | Self::Mosh
+        )
+    }
+
+    /// Whether the connection is a remote desktop (RDP or VNC).
+    #[must_use]
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::Rdp | Self::Vnc)
+    }
+
+    /// The port a connection of this kind usually has.
+    #[must_use]
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Telnet => 23,
+            Self::Rdp => 3389,
+            Self::Vnc => 5900,
+            Self::Serial | Self::Local => 0,
+            _ => 22,
+        }
     }
 }
 
@@ -259,6 +333,12 @@ fn is_false(b: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileError {
+    /// A tag is empty, too long, or has whitespace or control characters.
+    #[error("the tag {0:?} is not valid (one word of at most 64 characters)")]
+    InvalidTag(String),
+    /// More than [`MAX_TAGS`] tags.
+    #[error("too many tags (at most {MAX_TAGS})")]
+    TooManyTags,
     /// The host is empty.
     #[error("the host is empty")]
     EmptyHost,
@@ -330,6 +410,9 @@ pub enum ProfileError {
     /// A serial profile's port is not `COM1`..`COM256` or a `/dev/` path.
     #[error("the serial port must be COM1 to COM256 or a /dev/ path")]
     InvalidSerialPort,
+    /// A Mosh profile's server program holds a control character.
+    #[error("the mosh server program must be one line")]
+    InvalidMoshServer,
 }
 
 impl Profile {
@@ -362,6 +445,8 @@ impl Profile {
             kind: Kind::Terminal,
             password_command: String::new(),
             serial: LineSettings::default(),
+            mosh_server: String::new(),
+            tags: Vec::new(),
         }
     }
 
@@ -390,6 +475,36 @@ impl Profile {
         p
     }
 
+    /// A Mosh profile: SSH as `user` on `host:port` to start the server.
+    #[must_use]
+    pub fn mosh(name: impl Into<String>, host: impl Into<String>, user: impl Into<String>) -> Self {
+        let mut p = Self::new(name, host, user);
+        p.kind = Kind::Mosh;
+        p
+    }
+
+    /// A remote desktop profile of `kind` ([`Kind::Rdp`] or
+    /// [`Kind::Vnc`]) on `host` at the kind's usual port.
+    #[must_use]
+    pub fn desktop(
+        name: impl Into<String>,
+        kind: Kind,
+        host: impl Into<String>,
+        user: impl Into<String>,
+    ) -> Self {
+        let mut p = Self::new(name, host, user);
+        p.kind = kind;
+        p.port = kind.default_port();
+        p
+    }
+
+    /// The program a Mosh profile starts on the host.
+    #[must_use]
+    pub fn mosh_server_program(&self) -> &str {
+        let s = self.mosh_server.trim();
+        if s.is_empty() { "mosh-server" } else { s }
+    }
+
     /// A random 128-bit identifier as 32 hex digits.
     ///
     /// # Panics
@@ -406,7 +521,22 @@ impl Profile {
     /// # Errors
     /// The first problem found.
     pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.tags.len() > MAX_TAGS {
+            return Err(ProfileError::TooManyTags);
+        }
+        if let Some(t) = self.tags.iter().find(|t| !valid_tag(t)) {
+            return Err(ProfileError::InvalidTag(
+                t.chars().take(MAX_TAG_LEN).collect(),
+            ));
+        }
         match self.kind {
+            Kind::Local => {
+                return if self.host.chars().any(char::is_control) {
+                    Err(ProfileError::InvalidHost)
+                } else {
+                    Ok(())
+                };
+            }
             Kind::Serial => {
                 return if self.host.trim().is_empty() {
                     Err(ProfileError::EmptyHost)
@@ -435,7 +565,43 @@ impl Profile {
                     Ok(())
                 };
             }
-            Kind::Terminal | Kind::Sftp => {}
+            Kind::Mosh => {
+                if self.mosh_server.chars().any(char::is_control) {
+                    return Err(ProfileError::InvalidMoshServer);
+                }
+            }
+            Kind::Rdp | Kind::Vnc => {
+                let host = self.host.trim();
+                if host.is_empty() {
+                    return Err(ProfileError::EmptyHost);
+                }
+                if host.starts_with('-')
+                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(ProfileError::InvalidHost);
+                }
+                if self.user.chars().any(char::is_control) {
+                    return Err(ProfileError::InvalidUser);
+                }
+                if self.port == 0 {
+                    return Err(ProfileError::InvalidPort);
+                }
+                if self.jump.len() > MAX_JUMPS {
+                    return Err(ProfileError::TooManyJumps);
+                }
+                for hop in &self.jump {
+                    if let JumpHost::Destination(d) = hop {
+                        Self::parse_destination(d, "").validate().map_err(|e| {
+                            ProfileError::InvalidJump {
+                                hop: d.clone(),
+                                problem: Box::new(e),
+                            }
+                        })?;
+                    }
+                }
+                return Ok(());
+            }
+            Kind::Terminal | Kind::Sftp | Kind::Tunnels => {}
         }
         let host = self.host.trim();
         if host.is_empty() {
@@ -530,8 +696,36 @@ impl Profile {
     pub fn destination(&self) -> String {
         match self.kind {
             Kind::Serial => return self.host.trim().to_owned(),
+            Kind::Local if self.host.trim().is_empty() => return "local shell".to_owned(),
+            Kind::Local => return format!("local: {}", self.host.trim()),
             Kind::Telnet if self.port == 23 => return format!("telnet://{}", self.host.trim()),
             Kind::Telnet => return format!("telnet://{}:{}", self.host.trim(), self.port),
+            Kind::Mosh if self.port == 22 => {
+                return format!("mosh://{}@{}", self.user.trim(), self.host.trim());
+            }
+            Kind::Mosh => {
+                return format!(
+                    "mosh://{}@{}:{}",
+                    self.user.trim(),
+                    self.host.trim(),
+                    self.port
+                );
+            }
+            Kind::Rdp | Kind::Vnc => {
+                let scheme = if self.kind == Kind::Rdp { "rdp" } else { "vnc" };
+                let user = self.user.trim();
+                let at = if user.is_empty() || self.kind == Kind::Vnc {
+                    String::new()
+                } else {
+                    format!("{user}@")
+                };
+                let host = self.host.trim();
+                return if self.port == self.kind.default_port() {
+                    format!("{scheme}://{at}{host}")
+                } else {
+                    format!("{scheme}://{at}{host}:{}", self.port)
+                };
+            }
             _ => {}
         }
         if self.port == 22 {
@@ -732,6 +926,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tags_round_trip_and_are_checked() {
+        let mut p = Profile::new("web", "web.example", "me");
+        assert!(!toml::to_string(&p).unwrap().contains("tags"));
+        p.tags = vec!["production".into(), "équipe-1".into()];
+        assert_eq!(p.validate(), Ok(()));
+        let back: Profile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.tags, p.tags);
+        p.tags.push("two words".into());
+        assert_eq!(
+            p.validate(),
+            Err(ProfileError::InvalidTag("two words".into()))
+        );
+        p.tags = vec![String::new()];
+        assert!(p.validate().is_err());
+        p.tags = (0..=MAX_TAGS).map(|i| format!("t{i}")).collect();
+        assert_eq!(p.validate(), Err(ProfileError::TooManyTags));
+        assert!(!valid_tag(&"x".repeat(MAX_TAG_LEN + 1)));
+        assert!(valid_tag(&"é".repeat(MAX_TAG_LEN)));
+    }
+
+    #[test]
     fn serial_and_telnet_profiles() {
         let s = Profile::serial(
             "switch",
@@ -765,6 +980,65 @@ mod tests {
     }
 
     #[test]
+    fn mosh_profiles() {
+        let mut m = Profile::mosh("laptop", "box.example.org", "jurgen");
+        assert_eq!(m.validate(), Ok(()));
+        assert!(!m.kind.is_ssh());
+        assert!(m.kind.logs_in_with_ssh());
+        assert_eq!(m.destination(), "mosh://jurgen@box.example.org");
+        assert_eq!(m.mosh_server_program(), "mosh-server");
+        let text = toml::to_string(&m).unwrap();
+        assert!(text.contains("kind = \"mosh\""), "{text}");
+        assert!(!text.contains("mosh_server"));
+        m.mosh_server = "/opt/mosh/bin/mosh-server".into();
+        m.port = 2222;
+        let back: Profile = toml::from_str(&toml::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.kind, Kind::Mosh);
+        assert_eq!(back.mosh_server_program(), "/opt/mosh/bin/mosh-server");
+        assert_eq!(back.destination(), "mosh://jurgen@box.example.org:2222");
+        m.mosh_server = "a\nb".into();
+        assert_eq!(m.validate(), Err(ProfileError::InvalidMoshServer));
+        m.mosh_server.clear();
+        m.user.clear();
+        assert_eq!(
+            m.validate(),
+            Err(ProfileError::EmptyUser),
+            "SSH rules apply"
+        );
+    }
+
+    #[test]
+    fn desktop_profiles() {
+        let mut r = Profile::desktop("win", Kind::Rdp, "win.example.org", "jurgen");
+        assert_eq!(r.port, 3389);
+        assert_eq!(r.validate(), Ok(()));
+        assert!(r.kind.is_desktop() && !r.kind.is_ssh() && !r.kind.logs_in_with_ssh());
+        assert_eq!(r.destination(), "rdp://jurgen@win.example.org");
+        r.user.clear();
+        assert_eq!(r.validate(), Ok(()), "the user is asked for");
+        r.port = 3390;
+        assert_eq!(r.destination(), "rdp://win.example.org:3390");
+        let text = toml::to_string(&r).unwrap();
+        assert!(text.contains("kind = \"rdp\""), "{text}");
+        let back: Profile = toml::from_str(&text).unwrap();
+        assert_eq!(back.kind, Kind::Rdp);
+        r.jump = vec![JumpHost::Destination("ops@bastion".into())];
+        assert_eq!(r.validate(), Ok(()));
+        r.jump = vec![JumpHost::Destination("bastion".into())];
+        assert!(
+            matches!(r.validate(), Err(ProfileError::InvalidJump { .. })),
+            "a jump host needs its own SSH user"
+        );
+        let mut v = Profile::desktop("pi", Kind::Vnc, "pi.local", "ignored");
+        assert_eq!(v.destination(), "vnc://pi.local");
+        v.port = 5901;
+        assert_eq!(v.destination(), "vnc://pi.local:5901");
+        v.host = "-oProxy".into();
+        assert_eq!(v.validate(), Err(ProfileError::InvalidHost));
+        assert_eq!(Kind::Telnet.default_port(), 23);
+    }
+
+    #[test]
     fn kind_is_saved_only_when_not_a_terminal() {
         let mut p = Profile::new("files", "files.example.org", "up");
         assert!(!toml::to_string(&p).unwrap().contains("kind"));
@@ -772,6 +1046,23 @@ mod tests {
         let text = toml::to_string(&p).unwrap();
         assert!(text.contains("kind = \"sftp\""), "{text}");
         assert_eq!(toml::from_str::<Profile>(&text).unwrap(), p);
+        let mut l = Profile::new("here", "", "");
+        l.kind = Kind::Local;
+        assert_eq!(l.validate(), Ok(()));
+        assert_eq!(l.destination(), "local shell");
+        l.host = "htop -d 5".into();
+        assert_eq!(
+            (l.validate(), l.destination().as_str()),
+            (Ok(()), "local: htop -d 5")
+        );
+        l.host = "a\nb".into();
+        assert!(l.validate().is_err());
+        assert!(!Kind::Local.is_ssh() && !Kind::Local.logs_in_with_ssh());
+        p.kind = Kind::Tunnels;
+        let t = toml::to_string(&p).unwrap();
+        assert!(t.contains("kind = \"tunnels\""), "{t}");
+        assert!(Kind::Tunnels.is_ssh() && Kind::Tunnels.logs_in_with_ssh());
+        assert_eq!(Kind::Tunnels.default_port(), 22);
         // A file from before the field: a terminal.
         let old = text.replace("kind = \"sftp\"\n", "");
         assert_eq!(

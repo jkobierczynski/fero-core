@@ -13,7 +13,11 @@
 //! asks the server to listen; each connection arrives as a
 //! [`ForwardedConnection`](crate::ssh::ForwardedConnection) and the
 //! application connects it to the target through its
-//! [`Connector`](crate::traits::Connector).
+//! [`Connector`](crate::traits::Connector). A remote SOCKS forward
+//! ([`Forward::RemoteDynamic`], `ssh -R port` on its own) is a remote
+//! forward whose connections start with a SOCKS request: read it with
+//! [`socks_accept`] on the forwarded channel, connect from here, and
+//! answer with [`SocksRequest::reply`].
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -45,7 +49,8 @@ fn remote_bind() -> String {
 pub enum ForwardKind {
     /// Listen here, connect from the server (`ssh -L`).
     Local,
-    /// Listen on the server, connect from here (`ssh -R`).
+    /// Listen on the server, connect from here (`ssh -R`). Also the
+    /// kind of a remote SOCKS forward ([`Forward::RemoteDynamic`]).
     Remote,
     /// Listen here as a SOCKS proxy; each connection goes where the
     /// client asks, from the server (`ssh -D`).
@@ -83,11 +88,12 @@ impl ForwardKind {
 ///   { type = "local", bind_port = 8080, host = "db.internal", port = 5432 },
 ///   { type = "remote", bind_port = 9000, host = "127.0.0.1", port = 3000 },
 ///   { type = "dynamic", bind_port = 1080 },
+///   { type = "remote-dynamic", bind_port = 1080 },
 /// ]
 /// ```
 ///
 /// `bind_address` defaults to [`LOCAL_DEFAULT_BIND`] for local and dynamic
-/// forwards and to [`REMOTE_DEFAULT_BIND`] for remote ones, so nothing
+/// forwards and to [`REMOTE_DEFAULT_BIND`] for remote ones (SOCKS too), so nothing
 /// listens beyond the loopback interface unless asked to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -129,6 +135,18 @@ pub enum Forward {
         /// Local port.
         bind_port: u16,
     },
+    /// A SOCKS 4/4a/5 proxy the server listens on at
+    /// `bind_address:bind_port` (`ssh -R port`, OpenSSH 7.6 and later);
+    /// each connection goes where its client asks, from here. Its
+    /// [`kind`](Forward::kind) is [`ForwardKind::Remote`] and it has no
+    /// [`target`](Forward::target).
+    RemoteDynamic {
+        /// Address on the server, as for [`Forward::Remote`].
+        #[serde(default = "remote_bind")]
+        bind_address: String,
+        /// Port on the server; 0 lets the server choose.
+        bind_port: u16,
+    },
 }
 
 /// Why a forward is not usable.
@@ -156,9 +174,19 @@ impl Forward {
     pub fn kind(&self) -> ForwardKind {
         match self {
             Forward::Local { .. } => ForwardKind::Local,
-            Forward::Remote { .. } => ForwardKind::Remote,
+            Forward::Remote { .. } | Forward::RemoteDynamic { .. } => ForwardKind::Remote,
             Forward::Dynamic { .. } => ForwardKind::Dynamic,
         }
+    }
+
+    /// Whether connections say where they go with a SOCKS request: a
+    /// dynamic forward here or a remote SOCKS forward on the server.
+    #[must_use]
+    pub fn is_socks(&self) -> bool {
+        matches!(
+            self,
+            Forward::Dynamic { .. } | Forward::RemoteDynamic { .. }
+        )
     }
 
     /// Where it listens: address and port.
@@ -178,18 +206,23 @@ impl Forward {
             | Forward::Dynamic {
                 bind_address,
                 bind_port,
+            }
+            | Forward::RemoteDynamic {
+                bind_address,
+                bind_port,
             } => (bind_address.trim(), *bind_port),
         }
     }
 
-    /// Where connections go; `None` for a dynamic forward.
+    /// Where connections go; `None` for a SOCKS forward (see
+    /// [`Forward::is_socks`]).
     #[must_use]
     pub fn target(&self) -> Option<(&str, u16)> {
         match self {
             Forward::Local { host, port, .. } | Forward::Remote { host, port, .. } => {
                 Some((host.trim(), *port))
             }
-            Forward::Dynamic { .. } => None,
+            Forward::Dynamic { .. } | Forward::RemoteDynamic { .. } => None,
         }
     }
 
@@ -204,6 +237,8 @@ impl Forward {
 
     /// Parse `ssh`-style text: `[bind_address:]port:host:hostport` for a
     /// local or remote forward, `[bind_address:]port` for a dynamic one.
+    /// A remote forward given as `[bind_address:]port` alone is a remote
+    /// SOCKS forward ([`Forward::RemoteDynamic`]), as in OpenSSH.
     /// IPv6 addresses go in brackets (`[::1]:8080:[fd00::5]:80`). The
     /// result is validated.
     ///
@@ -226,8 +261,19 @@ impl Forward {
                 bind_port: port(p)?,
             },
             (ForwardKind::Dynamic, _) => return Err(ForwardError::Syntax("[address:]port")),
+            (ForwardKind::Remote, [p]) => Forward::RemoteDynamic {
+                bind_address: default_bind(),
+                bind_port: port(p)?,
+            },
+            (ForwardKind::Remote, [b, p]) => Forward::RemoteDynamic {
+                bind_address: (*b).to_owned(),
+                bind_port: port(p)?,
+            },
             (_, [bp, h, p]) => Self::with_target(kind, default_bind(), port(bp)?, h, port(p)?),
             (_, [b, bp, h, p]) => Self::with_target(kind, (*b).to_owned(), port(bp)?, h, port(p)?),
+            (ForwardKind::Remote, _) => {
+                return Err(ForwardError::Syntax("[address:]port[:host:port]"));
+            }
             _ => return Err(ForwardError::Syntax("[address:]port:host:port")),
         };
         forward.validate()?;
@@ -310,10 +356,15 @@ impl Forward {
 
 impl fmt::Display for Forward {
     /// `local 127.0.0.1:8080 -> db:5432`, `remote localhost:9000 ->
-    /// 127.0.0.1:3000` or `SOCKS 127.0.0.1:1080`.
+    /// 127.0.0.1:3000`, `SOCKS 127.0.0.1:1080` or `remote SOCKS
+    /// localhost:1080`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (addr, port) = self.listen();
-        write!(f, "{} {}:{port}", self.kind().label(), bracket(addr))?;
+        let label = match self {
+            Forward::RemoteDynamic { .. } => "remote SOCKS",
+            _ => self.kind().label(),
+        };
+        write!(f, "{label} {}:{port}", bracket(addr))?;
         if let Some((host, port)) = self.target() {
             write!(f, " -> {}:{port}", bracket(host))?;
         }
@@ -641,6 +692,30 @@ mod tests {
             ("localhost", 0)
         );
 
+        let rd = Forward::parse(ForwardKind::Remote, "1080").unwrap();
+        assert_eq!(
+            rd,
+            Forward::RemoteDynamic {
+                bind_address: "localhost".into(),
+                bind_port: 1080
+            }
+        );
+        assert_eq!(rd.kind(), ForwardKind::Remote);
+        assert!(rd.is_socks());
+        assert_eq!(rd.target(), None);
+        assert_eq!(rd.spec(), "1080");
+        assert_eq!(rd.to_string(), "remote SOCKS localhost:1080");
+        assert!(rd.is_loopback_only());
+        let rd_all = Forward::parse(ForwardKind::Remote, "*:1080").unwrap();
+        assert_eq!(rd_all.listen(), ("*", 1080));
+        assert_eq!(rd_all.spec(), "*:1080");
+        assert!(!rd_all.is_loopback_only());
+        assert_eq!(
+            Forward::parse(ForwardKind::Remote, "0").unwrap().listen(),
+            ("localhost", 0)
+        );
+        assert!(!r.is_socks());
+
         let d = Forward::parse(ForwardKind::Dynamic, "1080").unwrap();
         assert_eq!(d.to_string(), "SOCKS 127.0.0.1:1080");
         assert_eq!(d.target(), None);
@@ -673,6 +748,25 @@ mod tests {
         assert_eq!(Forward::parse(Local, "8080:db:0"), Err(E::InvalidPort));
         assert_eq!(Forward::parse(Local, "70000:db:1"), Err(E::InvalidPort));
         assert_eq!(Forward::parse(Dynamic, "0"), Err(E::InvalidPort));
+        assert_eq!(
+            Forward::parse(Remote, "a:b:c:d:e"),
+            Err(E::Syntax("[address:]port[:host:port]"))
+        );
+        assert_eq!(Forward::parse(Remote, "a:b:c"), Err(E::InvalidPort));
+        assert_eq!(
+            Forward::parse(Remote, "8080:db:5432"),
+            Ok(Forward::Remote {
+                bind_address: "localhost".into(),
+                bind_port: 8080,
+                host: "db".into(),
+                port: 5432,
+            })
+        );
+        assert_eq!(Forward::parse(Remote, "x"), Err(E::InvalidPort));
+        assert_eq!(
+            Forward::parse(Remote, "d b:1080"),
+            Err(E::InvalidBindAddress)
+        );
         assert_eq!(Forward::parse(Local, "8080::5432"), Err(E::InvalidHost));
         assert_eq!(Forward::parse(Local, "8080:d b:5432"), Err(E::InvalidHost));
         assert_eq!(
@@ -703,12 +797,15 @@ mod tests {
                 { type = "local", bind_port = 8080, host = "db", port = 5432 },
                 { type = "remote", bind_port = 9000, host = "127.0.0.1", port = 3000 },
                 { type = "dynamic", bind_port = 1080 },
+                { type = "remote-dynamic", bind_port = 1081 },
             ]"#,
         )
         .unwrap();
         assert_eq!(f.forwards[0].listen(), ("127.0.0.1", 8080));
         assert_eq!(f.forwards[1].listen(), ("localhost", 9000));
         assert_eq!(f.forwards[2].listen(), ("127.0.0.1", 1080));
+        assert_eq!(f.forwards[3].listen(), ("localhost", 1081));
+        assert!(matches!(f.forwards[3], Forward::RemoteDynamic { .. }));
         let back: F = toml::from_str(&toml::to_string(&f).unwrap()).unwrap();
         assert_eq!(back.forwards, f.forwards);
     }
